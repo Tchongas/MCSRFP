@@ -112,9 +112,19 @@ def main() -> int:
         [ds.cache[r][0] for p in ds.players for r in ds.runs[p]],
         [ds.cache[r][2] for p in ds.players for r in ds.runs[p]])
     ds.scaler = scaler
-    eval_rows = [{"run_id": r, "player_pseudo_id": m.loc[r, "player_pseudo_id"]}
-                 for r in by_role["train"] + by_role["val"] + unk_ids]
-    ds_eval = WindowDataset(eval_rows, tensors, mode="eval", seed=seed, scaler=scaler)
+    # Reuse ds.cache for train runs instead of loading a second full copy into RAM
+    eval_cache = dict(ds.cache)
+    for rid in by_role["val"] + unk_ids:
+        if rid not in eval_cache:
+            p = tensors / f"{rid}.npz"
+            if p.exists():
+                d = np.load(p)
+                eval_cache[rid] = (d["cont"], d["cat"], d["mask"])
+    print(f"loaded {len(ds.cache)} train runs, {len(eval_cache)} total eval runs", flush=True)
+
+    class _CacheWrap:
+        cache = eval_cache
+    ds_eval = _CacheWrap()
 
     suffix = f"-{args.tag}" if args.tag else ""
     out_dir = ROOT / "runs" / f"{date.today()}-m1small-f{k}-s{seed}{suffix}"
