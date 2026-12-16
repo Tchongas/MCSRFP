@@ -30,9 +30,13 @@ class RobustScaler:
         self.median_: np.ndarray | None = None
         self.iqr_: np.ndarray | None = None
 
-    def fit(self, conts: list[np.ndarray], masks: list[np.ndarray]) -> "RobustScaler":
-        vals = [c[~m].astype(np.float32) for c, m in zip(conts, masks) if (~m).any()]
+    def fit(self, conts: list[np.ndarray], masks: list[np.ndarray],
+            max_ticks: int = 2_000_000) -> "RobustScaler":
+        total = sum(int((~m).sum()) for m in masks)
+        stride = max(1, total // max_ticks)
+        vals = [c[~m][::stride].astype(np.float32) for c, m in zip(conts, masks) if (~m).any()]
         X = np.concatenate(vals, axis=0)
+        del vals
         self.median_ = np.median(X, axis=0)
         q25, q75 = np.percentile(X, [25, 75], axis=0)
         self.iqr_ = np.maximum(q75 - q25, 1e-3)
