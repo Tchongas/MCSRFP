@@ -1,0 +1,253 @@
+# Findings log — mcsrfp_tracks (spec v2.0)
+
+Running log of build results, anomalies and decisions worth the author's attention.
+Newest entries at the bottom. Numbers are produced by running code; provenance noted.
+
+## S0 — track build (done)
+
+- Builder `0.3.0` only; fix in `phases.py`: `projectelo.timeline.complete` (2 data values)
+  added to `POSITION_EXCLUDED`, and the position diagnostic now skips any event whose
+  `data` is not exactly 3 values. Failing test first. Track arrays unchanged by the fix —
+  only the alignment diagnostic inputs change.
+- Rebuilt `831.rrf`–`836.rrf`: 90 runs, all ok. Their stale `decode_error` lines remain
+  earlier in `build_log.jsonl` (append-only log; the `ok` lines supersede them).
+- Full build: **1,992 files, 588.7 s, 4 workers, 0 failed files** → 4,365 ok runs total.
+  Selection: 257 players with >=3 index-candidate runs (`configs/full.yaml`).
+- Gates: G2 PASS, G3 PASS (4,356/4,364 within 3 blocks at shift 0).
+  - **G4:** 40 overworld world-id ties (fixed mapping + `world_vote_tie` as spec'd) and
+    **1 run whose End events voted world 1** — new, unexplained.
+  - **G5:** 322/4,365 runs (7.4%) out-of-order phase pairs; dominant pattern
+    `nether.find_bastion` before `story.enter_the_nether` (portal exit next to a bastion).
+  - **Y1:** 2,770/4,365 runs have >=90° one-tick yaw jumps far from teleports (6,437 total)
+    — much larger share than the smoke pool suggested; affects section 8 camera masking.
+  - **R1:** position/camera regressions in 71 runs (max 2,011 ticks), event regressions in
+    3,371 runs (77%, mostly tiny; max 2,010). Runs with >100-tick regressions are the same
+    ~67–68 in both streams — consistent with a shifted clock segment, still unexplained.
+- Many new-pool files are multi-player (the six retried files alone carried 15 runs each).
+
+## S1 — manifest and truth table (done)
+
+- `data/manifest.parquet`: 4,405 runs, 340 players, sha256 `17c2015c…`. `data/private/`
+  holds `truth_table.parquet` and `salt.txt` (HMAC-SHA256 pseudonyms, 10 hex).
+- Every run joined to the index (`missing_index_ref: 0`); zero `duplicate`,
+  zero `no_timeline` (all runs have timeline events), 38 `quit`.
+- 40 tracks predate the current build log (only `exists` rows / early test builds);
+  their `active_ticks` and `look_updated_frac` are computed from the track arrays.
+- `elo_rank` dropped (mostly null in `meta_json`); `elo_rate` kept, evaluation-only.
+- **Author's thresholds** (`configs/data.yaml`, do not change after results):
+  `min_active_ticks: 3000`, `max_afk_share: 0.5`, `keep_quit_runs: true`, `min_runs: 20`.
+  Applied flags: `{ok: 4348, quit: 34, short: 17, afk: 6}` — 4 quit runs were also
+  afk/short and carry the stricter flag.
+- Usable-run counts per player: >=3: 257, >=5: 213, >=10: 120, **>=20: 68**, >=30: 43.
+- Observation: `min_active_ticks: 12000` would have removed 3,822/4,405 runs — most
+  ranked runs are ~9–10 min with ~60–70% tick write rate. Good thing 3,000 was chosen.
+
+## S2 — roles, folds, protocols (done)
+
+- `data/protocol/grouped` and `data/protocol/temporal`, each with players/runs parquet +
+  `protocol.json` (seed 42, manifest hash, O2 arrival/enrollment/later-query plan).
+- Roles per fold: ~48 known, ~12 test_unknown, 7 val_unknown, ~190 casual (K=5).
+- **Replayed seeds exist** (108 seed collisions): the temporal split originally leaked
+  gallery seeds into probes. Fixed by letting whole seed groups follow the newest-25%
+  probe designation; temporal probes now ~600/fold vs ~490 grouped.
+- 4 player-fold demotions known→casual in `grouped` (<3 probe runs), 0 in temporal.
+- **Interpretation:** the leakage seed rule is enforced between KNOWN players' gallery
+  and their probes only. Stranger queries may legitimately share a seed with a gallery
+  run (same match, opponent) — that is the measured "same-seed strangers" case in 7.5,
+  not a leak. The per-pairing rule is enforced at scoring time, not in the protocol.
+
+## Open items carried forward
+
+- End-vertical jumps (G2 note), R1 regressions, the single End→1 world-id vote, G5
+  ordering — all masked/flagged, none explained.
+- `n_usable_runs` in the truth table = non-{duplicate,short,afk} runs (quit counts as
+  usable while `keep_quit_runs` is true).
+- Results must eventually be reported with and without runs whose position/camera
+  regression exceeds 100 ticks (R1, spec section 3) — `max_regression_ticks` is in the
+  manifest for this.
+
+## S3 — masks, features v0, LDA baseline, gate Q
+
+- `configs/gate_q.yaml` + `configs/features.yaml` written with spec 9.4 / 8.1 values
+  (discont +-3 ticks, snap >=85 deg with neighbors <15 deg, speed mask +1 tick).
+- Masks: `src/mcsrfp/features/masks.py`; 6 synthetic tests green (portal snap masked,
+  isolated 90 deg snap masked, ramped 3-tick flick kept).
+- Open-set metrics: `src/mcsrfp/eval/openset.py` (l2 normalize, gallery centroids,
+  cosine scores, rank-k, threshold_for_far, dir_at_far, eer, DET helper,
+  `bootstrap_players` for 95% CIs over players only).
+- **EER convention**: impostor = ALL wrong-pair scores pooled. Max-other-centroid
+  per query legitimately shifts random-label EER to ~0.65 and makes the spec's
+  45-55% band unachievable; pooled pairs give ~0.50 at chance.
+- **Random-label arm design fix**: permuting TRAIN labels is not a valid control —
+  any fixed linear projection preserves player geometry (observed rank1 ~0.67).
+  The arm now also permutes the query->player truth at eval; rank1 ~2.6%, EER ~0.50.
+- **NaN guard**: pose fractions on empty world segments returned NaN in the first
+  features build (18 columns, 12.7k cells); guarded and rebuilt.
+- Features: 4,382 usable runs x 223 features -> `data/features_v0.parquet`
+  (16 ms/run, 0 failures).
+- LDA pipeline (`src/mcsrfp/models/lda_baseline.py`): StandardScaler -> PCA(64) ->
+  LDA(svd; lsqr lacks transform()). Constant/non-finite columns dropped at fit.
+- Baseline eval `scripts/05_baseline.py` -> `runs/2026-11-15-gateq/report.md`.
+
+### Gate Q result (grouped protocol, fixed thresholds — NOT tuned)
+
+| check | result |
+|---|---|
+| random-label rank1 < 5% | PASS (1.8-3.2%) |
+| random-label EER 45-55% | PASS (0.49-0.51) |
+| rank1 >= 20%, lower CI >= 10% | PASS (86-90%, CI lo ~0.80) |
+| EER <= 30%, upper CI <= 40% | PASS (5.3-5.9%, CI hi ~7.4%) |
+| **DIR @ 1% FAR > 5%** | **FAIL — fold0 4.1% < 5% (others 4.5-6.2%)** |
+| full >= setup_only - 5pts EER | PASS (5.6% vs ~22%) |
+| fold EER spread <= 10pts | PASS (0.6pt) |
+
+- Arm values: full r1 .86-.90 / eer .053-.059; setup_only r1 ~.29 / eer ~.22;
+  no_setup ~full; timing_only r1 ~.24 / eer ~.24; elo_only r1 ~.11 / eer ~.21.
+- ICC top features are render_distance (`f_rd_first` ICC 1.15) and look-write /
+  camera-tick stats — consistent with setup features dominating the baseline;
+  bottom ICCs are all-zero columns (rare poses, unvisited worlds).
+- Per spec, the DIR@1%FAR failure is reported and work stops at this package
+  boundary for review; no thresholds were changed after seeing results.
+
+## S4 — tensors and window dataset
+
+- `src/mcsrfp/features/tensorize.py`: per-run float16 cache
+  `data/tensors/<manifest_hash12>/<run_id>.npz` {cont (T,18), cat (T,5), mask}.
+  Channels exactly per 8.3; `mask` = cam_mask | speed_mask; non-mask continuous
+  channels zeroed at masked ticks, mask channels keep their 0/1 values.
+  Categorical -1 -> 'unknown' index at batch time (`remap_cat`), phase_id 8 = none.
+- `src/mcsrfp/data/dataset.py`: `WindowDataset` (train = uniform player -> run ->
+  start crops, rejects >30% masked, epoch = sum(T//1200); eval = fixed hop-600
+  windows, same masked filter), `RobustScaler` (median/IQR on train-run unmasked
+  ticks only), augmentation off by default (noise sigma .02; sens scale .8-1.25).
+  Deterministic given (seed, epoch, idx) via `default_rng((seed, epoch, idx))`.
+- `scripts/06_build_tensors.py`: 4,382/4,382 runs cached under
+  `data/tensors/17c2015cd1dd/` (manifest 17c2015c...), 0 failures, ~2 min.
+- 6 dataset tests green: shapes, masked ticks zero, >30%-masked windows dropped,
+  no cross-run crops, sub-window runs unreachable, player balancing, scaler from
+  train tensors only, determinism.
+- Epoch timing (fold-0 grouped train: 1,274 runs / 47 known players, 11,803 crops):
+  **~1.3 s single-process** for a full epoch of `__getitem__` incl. scaling —
+  data loading will not bottleneck the 1050 Ti. Resident tensor cache for the fold
+  ~669 MB; process ~772 MB working set. Full-cache runs fit comfortably in RAM.
+- Caveat: `block_progress`, `use`, `attack_reset` are event-flag channels (1 on the
+  event tick), while `container_open` is a held state between open and close —
+  matches the spec's wording per channel.
+
+## S5a — M1 model, AAM loss, sanity checks (stopped here per spec)
+
+- torch 2.15.0+cpu installed in the TCC venv (no CUDA build; GTX 1050 Ti can use the
+  CUDA wheel later if wanted — S5b on CPU tiny is ~540 ms/step).
+- `src/mcsrfp/models/tcn.py`: M1 per 9.1b — cat embeddings (4-dim, +unknown index,
+  vocabs 9/10/4/4/9), Conv1d stem, residual blocks Conv1d(k5,d)->BN->GELU->Dropout(.1)
+  ->Conv1d->BN->add->GELU, mean+std pooling, Linear->BN->L2norm.
+  m1_small = 64ch x dilations(1,2,4,8,16), ~0.23M params; m1_tiny = 32ch x (1,2,4).
+- `src/mcsrfp/models/aam.py`: AAMHead s=30 m=0.2, true-class logit s*cos(theta+m),
+  linear margin warm-up by step count.
+- Unit tests (6): output shapes, eval determinism, param count ~0.23M, RF 253
+  (tiny 61), AAM vs hand-computed toy (acos->cos round-trip needs 5e-3 tol),
+  margin warm-up schedule. 99 tests pass overall.
+- **Overfit test PASS**: 64 real windows, 8 players, M1-tiny, no aug, AdamW 2e-3 —
+  accuracy 1.000 by ~step 50, loss ~0 at step 300 (150 s on CPU).
+- **Random-labels test PASS (with caveat)**: M1-tiny, 200 steps on shuffled labels —
+  val EER **0.693** on 187 targets / 277 strangers. Spec's leak criterion is
+  EER < ~0.4, so this passes; the high side (not the leaky side) is expected because
+  the impostor score is the stranger's BEST centroid score (max of 47), which sits
+  above a random own-centroid score at chance — same max-of-many asymmetry seen with
+  the M0 arm. A <0.4 value would have indicated identity leaking into inputs.
+- Next: S5b real training (AdamW 2e-3, cosine, up to 60 epochs, early stop on val EER)
+  — CPU timing measured ~540 ms/step for tiny; M1-small epoch estimate TBD on first
+  epoch of S5b (spec wants the real number reported).
+
+## S5b — first M1-small training (fold 0, seed 42, 30 epochs)
+
+- torch replaced with **2.6.0+cu124** (official wheels dropped Pascal sm_61 in 2.7;
+  CUDA 12.4 build works on the GTX 1050 Ti). GPU detected and used.
+- **Measured epoch: ~76 s GPU vs 439 s CPU** (~6x faster end-to-end incl. eval;
+  GPU peak 1,435 MB). CPU-only estimate would have been ~7 h for 60 epochs —
+  the CUDA install was the right call. 30-epoch run: **2,308 s (~38 min)**.
+- `scripts/08_train.py`: spec recipe verbatim — AdamW 2e-3 (1-epoch linear warm-up
+  then cosine), wd 1e-4 off BN/bias, batch 128, clip 5.0, AAM margin warm-up
+  10 epochs, augmentation ON (noise .02 + sens scale), early stop patience 8 on
+  val EER, checkpoint best.pt on lowest EER, JSONL+CSV+TensorBoard logs.
+  Epochs reduced 60 -> 30 for this test run (user decision).
+- **Training curve**: loss 4.88 -> 0.17; val rank-1 0.13 -> 0.995; val EER 0.56
+  -> best 0.0053 (epoch 26). Rank-1 hit 1.0 by epoch 7; EER kept improving to the
+  cosine tail. No early stop triggered.
+- Validation is O1-style within training reach only: known val runs vs
+  val_unknown strangers; probe/test_unknown untouched. `best.pt` stores model,
+  head, scaler stats and player order for S5c evaluation.
+- Note: checkpoint dir `runs/2026-11-15-m1small-f0-s42/` (train_log.jsonl, best.pt, tb/).
+
+## mcsrfp CLI (user-requested tooling)
+
+- `mcsrfp` entry point installed via `pip install -e .` into the TCC venv
+  (`src/mcsrfp/cli.py`, `[project.scripts]` in pyproject.toml). TCC's own CLI is
+  untouched — user chose a separate tool over `tcc model ...`.
+- Commands: `mcsrfp stats` (manifest/protocol/artifact overview),
+  `mcsrfp models` (runs/*/best.pt with players/epoch/val_eer),
+  `mcsrfp embed <run_id> --ckpt <best.pt> [--fold K --topk N]` (embeds a run,
+  prints top-k gallery matches with cosine scores).
+- Verified live: a fold-0 probe run matched its true player at +0.936 cosine
+  (next best +0.48). A casual player's run correctly showed no dominant match —
+  they are strangers in fold 0's gallery (known in folds 1-3, test_unknown in 4).
+
+## Player similarity tooling (user-requested)
+
+- `src/mcsrfp/models/embed_cache.py::build_embeddings`: one pass over all 4,382
+  usable runs through best.pt -> `run_embeddings.parquet` + `player_embeddings.parquet`
+  (player = re-normalized mean of run embeddings) inside the checkpoint dir.
+- `mcsrfp similar [player|none]` and `mcsrfp compare <a> <b>`; inputs resolve
+  nickname OR pseudo id via the private truth table.
+- **Suspicious pairs surfaced immediately**: S0eul(b460d53e30, 4 runs) /
+  toomcoos(c83c1c6010, 5 runs) at +0.90, and several pairs at 0.85-0.90 vs a
+  typical different-player ~0.5. Candidate same-person-two-accounts — feeds the
+  spec's label-noise suspicious-pairs audit. Not leakage: these are casual
+  players outside fold-0's training set.
+- Note: player embeddings come from a model trained on fold-0's 47 known
+  players only; similarities among untrained players are exploratory, not the
+  formal evaluation (S5c).
+
+## S5c — Gate M evaluation tooling (ready for 3-seed run)
+
+- Dataset has grown during ongoing collection to **25,581 runs / 683 players**
+  (manifest sha256 `1afc4087ad26`, tensor cache `data/tensors/1afc4087ad26/`,
+  ~212 known players per fold in `data/protocol/grouped/`).
+- Existing checkpoints (`2026-11-15`, `2026-11-16`, `2026-11-19`) were trained on
+  earlier, smaller manifests (47, 70, 108 known players) and therefore cannot be
+  evaluated against `1afc4087ad26` without split mismatch.
+- Implemented S5c per SPEC 9.5 & 10:
+  - `configs/gate_m.yaml`: fixed Gate M thresholds written before evaluation.
+  - `src/mcsrfp/eval/embed_eval.py`: `evaluate_o1_embeddings` (rank-1/5, player-bootstrap
+    95% CIs, `test_unknown` stranger EER, pooled EER for M0 comparison, DIR@1% and 0.1% FAR
+    calibrated on `val_unknown`, `casual` FAR) + `check_gate_m`.
+  - `scripts/09_gate_m.py`: enforces exact checkpoint↔fold known-player match, evaluates
+    both all runs and excluding R1 > 100 ticks, writes `report.md` and `results.json`.
+  - `tests/test_embed_eval.py`: 4 synthetic tests passing (103 tests total).
+- Next: train 3 seeds on the current manifest (or once collection pauses) with
+  `scripts/08_train.py`, then run `scripts/09_gate_m.py --ckpts ...`.
+
+## S6 — Ablation study & controls tooling (ready for Colab)
+
+- `configs/ablation/s6_budget.yaml`: written budget and arms (7 signal groups ×
+  zero/shuffle perturbation + test-time controls `no_setup`, `setup_only`,
+  `shuffle_time`, `sens_scale_test`).
+- `src/mcsrfp/eval/ablate.py`: exact 7-group partition of all 18 continuous + 5
+  categorical channels, `apply_channel_mask` (`zero`/`shuffle`), `apply_control_transform`,
+  `ablation_verdict` (SPEC 9.2 rule), and `feature_icc_anova`.
+- `scripts/10_ablate.py`: `--mode perturb` (query-time zero/shuffle + controls) and
+  `--mode icc` (top/bottom 20 ICC + ANOVA F-value on `features_v0.parquet`).
+- `scripts/08_train.py`: added `--keep-groups`, `--drop-groups`, `--no-aug`, and `--tag`
+  so retrained group-only / leave-one-group-out arms run directly on Colab.
+- `tests/test_ablate.py`: 6 unit tests passing (109 tests total).
+
+## S7 — Evaluation suite tooling (ready for Colab)
+
+- `src/mcsrfp/eval/s7_suite.py`: O2 sequential enrollment (`evaluate_o2_sequential`,
+  n=1/3/5/10, first-appearance FAR, returning rank-1/false-new, known degradation),
+  simulated account sharing (`evaluate_account_sharing`), minutes-vs-evidence curve
+  (`evaluate_minutes_curve`), pseudonym-only suspicious-pairs audit (`find_suspicious_pairs`),
+  and worst-player failure analysis (`worst_players_analysis`).
+- `scripts/11_s7_eval.py`: runs the full S7 suite on either `grouped` or `temporal`
+  protocol from a frozen checkpoint, writing `report.md` and `results.json`.
+- `tests/test_s7_suite.py`: 3 unit tests passing (112 tests total).

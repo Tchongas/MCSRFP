@@ -1,0 +1,21 @@
+# Gate M thresholds — SPEC 9.5, written BEFORE the first result is seen.
+# Evaluated on M1-small, protocol O1 (random grouped probes), query = one full run.
+gate: M
+protocol: O1
+probe_protocol: grouped
+query: one_full_run
+min_seeds: 3
+sanity:
+  overfit_pass: true
+  random_labels_pass: true
+generalization:
+  eer_max: 0.35                        # EER on test_unknown strangers at most 35%
+  eer_ub95_max: 0.42                   # upper bound of 95% player-bootstrap interval
+  dir_at_far_1pct_min: 0.05            # DIR at 1% FAR strictly above 5%
+identification:
+  rank1_min: 0.20                      # rank-1 on probe runs at least 20%
+  rank1_lb95_min: 0.10                 # lower bound of 95% player-bootstrap interval
+vs_baseline:
+  max_eer_worse_than_m0: 0.03          # M1-small EER no more than 3 pts worse than M0
+stability:
+  eer_spread_max: 0.10                 # highest minus lowest EER across seeds/folds

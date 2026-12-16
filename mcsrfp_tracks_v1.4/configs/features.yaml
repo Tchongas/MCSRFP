@@ -1,0 +1,8 @@
+# Feature and mask parameters — SPEC 8.1/8.2. `no_snap_mask` is an ablation arm.
+camera_mask:
+  discont_dilate_ticks: 3      # mask discont ticks plus this many on each side
+  snap_dyaw_deg: 85.0          # isolated snap: |d_yaw| at least this
+  snap_neighbor_deg: 15.0      # ... while |d_yaw| at ticks +-1 and +-2 is below this
+speed_mask:
+  extra_ticks_after_discont: 1 # mask discont ticks and this many following ticks
+snap_mask: true                # ablation arm `no_snap_mask` sets this false

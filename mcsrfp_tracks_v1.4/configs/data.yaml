@@ -1,0 +1,21 @@
+index: ../../TCC/data/tcc.sqlite3
+decoder_version: 0.3.1
+shortlist_players: 20
+max_runs_per_player: 40
+min_candidate_runs: 20
+min_span_ticks: 6000
+min_records: 1
+min_meta_version: 40
+seed: 42
+# quality thresholds chosen by the author from the S1 histograms (SPEC 11); do not change
+min_active_ticks: 3000
+max_afk_share: 0.5
+keep_quit_runs: true
+min_runs: 20
+files_output: ../data/smoke_files.txt
+private_output: ../data/private/smoke_selection.json
+report_output: ../data/smoke_selection.json
+world_ids:
+  overworld: 0
+  nether: 1
+  end: 2

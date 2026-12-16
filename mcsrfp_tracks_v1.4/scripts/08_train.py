@@ -1,0 +1,239 @@
+"""S5b: train M1-small on one fold, one seed (SPEC 9.1b optimization settings).
+
+AdamW lr 2e-3 (1-epoch warm-up then cosine to 60), weight decay 1e-4 except BatchNorm
+and biases, batch 128, grad clip 5.0, AAM margin warm-up over the first 10 epochs,
+early stopping patience 8 on validation EER. Augmentation on: gaussian noise (sigma
+.02 scaled units) + camera-velocity scaling U[0.8,1.25].
+
+Validation each epoch: embed val runs of known players + val_unknown runs (fixed
+hop-600 windows, mean per run); gallery = train-run centroids; metrics = rank-1 on
+val and EER (val targets vs val_unknown strangers). Checkpoint on lowest EER.
+Never touches probe runs or test_unknown players.
+
+Logs JSONL + CSV (+ TensorBoard if installed) under runs/<date>-m1small-f<k>-s<seed>/.
+"""
+import argparse
+import json
+import sys
+import time
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as Fn
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from mcsrfp.data.dataset import RobustScaler, WindowDataset  # noqa: E402
+from mcsrfp.data.manifest import manifest_hash  # noqa: E402
+from mcsrfp.eval.ablate import apply_channel_mask  # noqa: E402
+from mcsrfp.eval.openset import cosine_scores, eer, gallery_centroids  # noqa: E402
+from mcsrfp.models import AAMHead, m1_small  # noqa: E402
+
+BATCH, EPOCHS, PATIENCE = 128, 60, 8
+
+
+def embed_runs(model, ds_eval, rids, scaler, batch=256, device="cpu",
+               keep_groups=None, drop_groups=None):
+    model.eval()
+    out = {}
+    with torch.no_grad():
+        for rid in rids:
+            if rid not in ds_eval.cache:
+                continue
+            cont, cat, mask = ds_eval.cache[rid]
+            vecs = []
+            for s in range(0, len(cont) - 1200 + 1, 600):
+                if mask[s:s + 1200].mean() > 0.30:
+                    continue
+                c_win = scaler.transform(cont[s:s + 1200])
+                k_win = WindowDataset.remap_cat(cat[s:s + 1200])
+                if keep_groups or drop_groups:
+                    c_win, k_win = apply_channel_mask(
+                        c_win, k_win, keep_groups=keep_groups, drop_groups=drop_groups, mode="zero"
+                    )
+                vecs.append((c_win, k_win))
+            if not vecs:
+                continue
+            es = []
+            for i in range(0, len(vecs), batch):
+                X = torch.from_numpy(np.stack([v[0] for v in vecs[i:i + batch]])).float().to(device)
+                C = torch.from_numpy(np.stack([v[1] for v in vecs[i:i + batch]])).long().to(device)
+                es.append(model(X, C))
+            out[rid] = Fn.normalize(torch.cat(es).mean(0), dim=0).cpu().numpy()
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fold", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--epochs", type=int, default=EPOCHS)
+    ap.add_argument("--eval-every", type=int, default=1,
+                    help="run validation every N epochs (early-stop patience counts evals)")
+    ap.add_argument("--keep-groups", nargs="+", default=None,
+                    help="S6 ablation: train using only these signal groups")
+    ap.add_argument("--drop-groups", nargs="+", default=None,
+                    help="S6 ablation: train without these signal groups")
+    ap.add_argument("--no-aug", action="store_true", help="disable training augmentation")
+    ap.add_argument("--tag", default=None, help="optional suffix for run directory name")
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = ap.parse_args()
+    k, seed = args.fold, args.seed
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+    print(f"device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+
+    tensors = ROOT / "data" / "tensors" / manifest_hash(ROOT / "data" / "manifest.parquet")[:12]
+    manifest = pd.read_parquet(ROOT / "data" / "manifest.parquet")
+    m = manifest.set_index("run_id")
+    players = pd.read_parquet(ROOT / "data/protocol/grouped/players.parquet")
+    runs = pd.read_parquet(ROOT / "data/protocol/grouped/runs.parquet")
+    known = set(players[(players.fold == k) & (players.role == "known")].player_pseudo_id)
+    val_unk = set(players[(players.fold == k) & (players.role == "val_unknown")].player_pseudo_id)
+    rf = runs[runs.fold == k]
+    by_role = {role: [r for r in rf[rf.role == role].run_id
+                      if m.loc[r, "player_pseudo_id"] in known]
+               for role in ("train", "val")}
+    unk_ids = [r for r in rf[rf.role == "query"].run_id
+               if m.loc[r, "player_pseudo_id"] in val_unk]
+
+    rows = [{"run_id": r, "player_pseudo_id": m.loc[r, "player_pseudo_id"]}
+            for r in by_role["train"]]
+    ds = WindowDataset(rows, tensors, mode="train", seed=seed,
+                       augment_noise=not args.no_aug, augment_sens=not args.no_aug)
+    scaler = RobustScaler().fit(
+        [ds.cache[r][0] for p in ds.players for r in ds.runs[p]],
+        [ds.cache[r][2] for p in ds.players for r in ds.runs[p]])
+    ds.scaler = scaler
+    eval_rows = [{"run_id": r, "player_pseudo_id": m.loc[r, "player_pseudo_id"]}
+                 for r in by_role["train"] + by_role["val"] + unk_ids]
+    ds_eval = WindowDataset(eval_rows, tensors, mode="eval", seed=seed, scaler=scaler)
+
+    suffix = f"-{args.tag}" if args.tag else ""
+    out_dir = ROOT / "runs" / f"{date.today()}-m1small-f{k}-s{seed}{suffix}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_f = open(out_dir / "train_log.jsonl", "a")
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+        tb = SummaryWriter(out_dir / "tb")
+    except Exception:
+        tb = None
+
+    model, head = m1_small().to(device), AAMHead(64, len(ds.players)).to(device)
+    # weight decay only on non-BN, non-bias params (SPEC 9.1b)
+    decay, nodecay = [], []
+    for mod in (model, head):
+        for name, p in mod.named_parameters():
+            (nodecay if name.endswith("bias") or "bn" in name or ".b" in name
+             else decay).append(p)
+    opt = torch.optim.AdamW([
+        {"params": decay, "weight_decay": 1e-4},
+        {"params": nodecay, "weight_decay": 0.0}], lr=0.0)
+    steps_per_epoch = len(ds) // BATCH
+    total_steps = args.epochs * steps_per_epoch
+    margin_warmup = 10 * steps_per_epoch
+    player_idx = {p: i for i, p in enumerate(ds.players)}
+
+    def set_lr(step):
+        base = 2e-3
+        if step < steps_per_epoch:
+            lr = base * step / steps_per_epoch
+        else:
+            t = (step - steps_per_epoch) / max(1, total_steps - steps_per_epoch)
+            lr = base * 0.5 * (1 + np.cos(np.pi * t))
+        for g in opt.param_groups:
+            g["lr"] = lr
+        return lr
+
+    rng = np.random.default_rng(seed)
+    step, best_eer, bad_epochs = 0, np.inf, 0
+    t_train = time.time()
+    for epoch in range(args.epochs):
+        ds.set_epoch(epoch)
+        model.train()
+        ep_loss, ep_n, t0 = 0.0, 0, time.time()
+        for _ in range(steps_per_epoch):
+            items = [ds[int(rng.integers(len(ds)))] for _ in range(BATCH)]
+            xs, cs = [], []
+            for it in items:
+                c_win, k_win = it[0], WindowDataset.remap_cat(it[1])
+                if args.keep_groups or args.drop_groups:
+                    c_win, k_win = apply_channel_mask(
+                        c_win, k_win, keep_groups=args.keep_groups,
+                        drop_groups=args.drop_groups, mode="zero"
+                    )
+                xs.append(c_win)
+                cs.append(k_win)
+            X = torch.from_numpy(np.stack(xs)).float().to(device)
+            C = torch.from_numpy(np.stack(cs)).long().to(device)
+            y = torch.tensor([i[2] for i in items]).to(device)
+            lr = set_lr(step)
+            opt.zero_grad()
+            head.set_step(step)
+            loss = Fn.cross_entropy(head(model(X, C), y, margin_warmup), y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                list(model.parameters()) + list(head.parameters()), 5.0)
+            opt.step()
+            ep_loss += loss.item()
+            ep_n += 1
+            step += 1
+        # ---- validation (every --eval-every epochs, and always epoch 0) ----
+        eval_epoch = epoch == 0 or (epoch + 1) % args.eval_every == 0 or epoch == args.epochs - 1
+        rank1 = val_eer = None
+        if eval_epoch:
+            ge = embed_runs(model, ds_eval, by_role["train"], scaler, device=device,
+                            keep_groups=args.keep_groups, drop_groups=args.drop_groups)
+            cents = gallery_centroids(np.stack(list(ge.values())),
+                                      np.array([m.loc[r, "player_pseudo_id"] for r in ge]))
+            pids = np.array(sorted(cents))
+            Cm = np.stack([cents[p] for p in pids])
+            ve = embed_runs(model, ds_eval, by_role["val"], scaler, device=device,
+                            keep_groups=args.keep_groups, drop_groups=args.drop_groups)
+            S = cosine_scores(np.stack(list(ve.values())), Cm)
+            tp = np.array([m.loc[r, "player_pseudo_id"] for r in ve])
+            rank1 = float(np.mean(pids[S.argmax(1)] == tp))
+            ue = embed_runs(model, ds_eval, unk_ids, scaler, device=device,
+                            keep_groups=args.keep_groups, drop_groups=args.drop_groups)
+            genuine = np.array([S[i, np.where(pids == tp[i])[0][0]] for i in range(len(S))])
+            stranger = cosine_scores(np.stack(list(ue.values())), Cm).max(1) if ue else np.array([0.5])
+            val_eer = eer(genuine, stranger)
+        rec = {"epoch": epoch, "loss": ep_loss / max(ep_n, 1), "lr": lr,
+               "val_rank1": rank1, "val_eer": val_eer,
+               "epoch_s": round(time.time() - t0, 1), "margin": head.current_margin(margin_warmup)}
+        if device.type == "cuda":
+            rec["gpu_mb"] = round(torch.cuda.max_memory_allocated() / 2**20)
+        print(json.dumps(rec), flush=True)
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+        if tb:
+            for key in ("loss", "val_rank1", "val_eer", "lr", "margin"):
+                if rec[key] is not None:
+                    tb.add_scalar(key, rec[key], epoch)
+            tb.flush()
+        if not eval_epoch:
+            continue
+        if val_eer < best_eer:
+            best_eer, bad_epochs = val_eer, 0
+            torch.save({"model": model.state_dict(), "head": head.state_dict(),
+                        "epoch": epoch, "val_eer": val_eer, "scaler_med": scaler.median_,
+                        "scaler_iqr": scaler.iqr_, "players": ds.players},
+                       out_dir / "best.pt")
+        else:
+            bad_epochs += 1
+            if bad_epochs >= PATIENCE:
+                print(f"early stop at epoch {epoch} (best val_eer {best_eer:.4f})")
+                break
+    print(f"done: best val_eer {best_eer:.4f}, total {time.time() - t_train:.0f}s -> {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,52 @@
+# --- Privacy & sensitive data (NEVER commit) ---
+**/data/private/
+**/truth_table.parquet
+**/salt.txt
+**/smoke_selection.json
+identity-map.json
+
+# --- Large data, replays, databases & archives ---
+*.rrf
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.npz
+*.parquet
+*.tar
+*.tar.gz
+*.zip
+*.pt
+*.pth
+
+# --- Project data & output folders ---
+/data/
+mcsrfp_tracks_v1.4/data/
+mcsrfp_tracks_v1.4/runs/
+TCC/replays/
+TCC/data/
+TCC/out/
+video_animations/media/
+_legacy_smp/
+
+# --- Downloader runtime state ---
+.replay_download.lock
+replay_download_state.json
+
+# --- Python & tooling ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# --- OS / Editor ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

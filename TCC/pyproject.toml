@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rrf-decoder"
+version = "0.3.1"
+requires-python = ">=3.11"
+dependencies = ["zstandard==0.23.0"]
+
+[project.optional-dependencies]
+test = ["pytest==8.3.5"]
+
+[project.scripts]
+rrf = "rrf.cli:main"
+tcc = "rrf.tcc_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["rrf*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

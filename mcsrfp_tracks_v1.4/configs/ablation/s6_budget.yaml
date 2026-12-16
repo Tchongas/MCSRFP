@@ -1,0 +1,26 @@
+# S6 ablation study budget and arms — SPEC 9.2, 9.3 (written before running).
+package: S6
+protocol: O1
+probe_protocol: grouped
+fold: 0
+seeds: [42, 43, 44]
+epochs: 30
+groups:
+  - camera
+  - movement
+  - state
+  - actions
+  - inventory_ui
+  - setup
+  - context
+perturb_modes:
+  - zero
+  - shuffle
+test_time_controls:
+  - full
+  - no_setup
+  - setup_only
+  - shuffle_time
+  - sens_scale_test
+verdict_rule:
+  chance_dir1: 0.05

@@ -1,0 +1,16 @@
+index: ../../TCC/data/tcc.sqlite3
+decoder_version: 0.3.1
+shortlist_players: 257
+max_runs_per_player: 10000
+min_candidate_runs: 3
+min_span_ticks: 6000
+min_records: 1
+min_meta_version: 40
+seed: 42
+files_output: ../data/all_files.txt
+private_output: ../data/private/all_selection.json
+report_output: ../data/all_selection.json
+world_ids:
+  overworld: 0
+  nether: 1
+  end: 2
