@@ -31,20 +31,25 @@ from mcsrfp.data.dataset import RobustScaler, WindowDataset  # noqa: E402
 from mcsrfp.data.manifest import manifest_hash  # noqa: E402
 from mcsrfp.eval.ablate import apply_channel_mask  # noqa: E402
 from mcsrfp.eval.openset import cosine_scores, eer, gallery_centroids  # noqa: E402
+from mcsrfp.features.tensorize import load_tensor  # noqa: E402
 from mcsrfp.models import AAMHead, m1_small  # noqa: E402
 
 BATCH, EPOCHS, PATIENCE = 128, 60, 8
 
 
-def embed_runs(model, ds_eval, rids, scaler, batch=256, device="cpu",
-               keep_groups=None, drop_groups=None):
+def embed_runs(model, tensors_dir, rids, scaler, batch=256, device="cpu",
+               keep_groups=None, drop_groups=None, cache=None):
     model.eval()
     out = {}
     with torch.no_grad():
         for rid in rids:
-            if rid not in ds_eval.cache:
-                continue
-            cont, cat, mask = ds_eval.cache[rid]
+            if cache is not None and rid in cache:
+                cont, cat, mask = cache[rid]
+            else:
+                p = tensors_dir / f"{rid}.npz"
+                if not p.exists():
+                    continue
+                cont, cat, mask = load_tensor(p)
             vecs = []
             for s in range(0, len(cont) - 1200 + 1, 600):
                 if mask[s:s + 1200].mean() > 0.30:
@@ -104,27 +109,27 @@ def main() -> int:
     unk_ids = [r for r in rf[rf.role == "query"].run_id
                if m.loc[r, "player_pseudo_id"] in val_unk]
 
-    rows = [{"run_id": r, "player_pseudo_id": m.loc[r, "player_pseudo_id"]}
+    rows = [{"run_id": r, "player_pseudo_id": m.loc[r, "player_pseudo_id"],
+             "n_ticks_kept": int(m.loc[r, "n_ticks_kept"])}
             for r in by_role["train"]]
     ds = WindowDataset(rows, tensors, mode="train", seed=seed,
-                       augment_noise=not args.no_aug, augment_sens=not args.no_aug)
-    scaler = RobustScaler().fit(
-        [ds.cache[r][0] for p in ds.players for r in ds.runs[p]],
-        [ds.cache[r][2] for p in ds.players for r in ds.runs[p]])
+                       augment_noise=not args.no_aug, augment_sens=not args.no_aug,
+                       max_cache=3000)
+    # Fit RobustScaler on a deterministic sample of up to 500 training runs (<400 MB RAM)
+    all_tr_rids = [r for p in ds.players for r in ds.runs[p]]
+    fit_rng = np.random.default_rng(seed)
+    sample_rids = (all_tr_rids if len(all_tr_rids) <= 500
+                   else [all_tr_rids[i] for i in fit_rng.choice(len(all_tr_rids), 500, replace=False)])
+    fit_conts, fit_masks = [], []
+    for r in sample_rids:
+        c, _, mk = load_tensor(tensors / f"{r}.npz")
+        fit_conts.append(c)
+        fit_masks.append(mk)
+    scaler = RobustScaler().fit(fit_conts, fit_masks)
+    del fit_conts, fit_masks
     ds.scaler = scaler
-    # Reuse ds.cache for train runs instead of loading a second full copy into RAM
-    eval_cache = dict(ds.cache)
-    for rid in by_role["val"] + unk_ids:
-        if rid not in eval_cache:
-            p = tensors / f"{rid}.npz"
-            if p.exists():
-                d = np.load(p)
-                eval_cache[rid] = (d["cont"], d["cat"], d["mask"])
-    print(f"loaded {len(ds.cache)} train runs, {len(eval_cache)} total eval runs", flush=True)
-
-    class _CacheWrap:
-        cache = eval_cache
-    ds_eval = _CacheWrap()
+    print(f"ready: {len(ds.players)} players, {len(all_tr_rids)} train runs, "
+          f"{len(ds)} windows/epoch (LRU cache=3000)", flush=True)
 
     suffix = f"-{args.tag}" if args.tag else ""
     out_dir = ROOT / "runs" / f"{date.today()}-m1small-f{k}-s{seed}{suffix}"
@@ -199,19 +204,19 @@ def main() -> int:
         eval_epoch = epoch == 0 or (epoch + 1) % args.eval_every == 0 or epoch == args.epochs - 1
         rank1 = val_eer = None
         if eval_epoch:
-            ge = embed_runs(model, ds_eval, by_role["train"], scaler, device=device,
-                            keep_groups=args.keep_groups, drop_groups=args.drop_groups)
+            ge = embed_runs(model, tensors, by_role["train"], scaler, device=device,
+                            keep_groups=args.keep_groups, drop_groups=args.drop_groups, cache=ds.cache)
             cents = gallery_centroids(np.stack(list(ge.values())),
                                       np.array([m.loc[r, "player_pseudo_id"] for r in ge]))
             pids = np.array(sorted(cents))
             Cm = np.stack([cents[p] for p in pids])
-            ve = embed_runs(model, ds_eval, by_role["val"], scaler, device=device,
-                            keep_groups=args.keep_groups, drop_groups=args.drop_groups)
+            ve = embed_runs(model, tensors, by_role["val"], scaler, device=device,
+                            keep_groups=args.keep_groups, drop_groups=args.drop_groups, cache=ds.cache)
             S = cosine_scores(np.stack(list(ve.values())), Cm)
             tp = np.array([m.loc[r, "player_pseudo_id"] for r in ve])
             rank1 = float(np.mean(pids[S.argmax(1)] == tp))
-            ue = embed_runs(model, ds_eval, unk_ids, scaler, device=device,
-                            keep_groups=args.keep_groups, drop_groups=args.drop_groups)
+            ue = embed_runs(model, tensors, unk_ids, scaler, device=device,
+                            keep_groups=args.keep_groups, drop_groups=args.drop_groups, cache=ds.cache)
             genuine = np.array([S[i, np.where(pids == tp[i])[0][0]] for i in range(len(S))])
             stranger = cosine_scores(np.stack(list(ue.values())), Cm).max(1) if ue else np.array([0.5])
             val_eer = eer(genuine, stranger)

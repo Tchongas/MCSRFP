@@ -38,15 +38,17 @@ def _git_commit() -> str:
         return "unknown"
 
 
-def _embed_rids(model, cache: dict, rids: list[str], scaler: RobustScaler,
+def _embed_rids(model, tensors_dir: Path, rids: list[str], scaler: RobustScaler,
                 device: torch.device, batch: int = 256) -> tuple[list[str], np.ndarray]:
     model.eval()
     kept, embs = [], []
     with torch.no_grad():
         for rid in rids:
-            if rid not in cache:
+            p = tensors_dir / f"{rid}.npz"
+            if not p.exists():
                 continue
-            cont, cat, mask = cache[rid]
+            d = np.load(p)
+            cont, cat, mask = d["cont"], d["cat"], d["mask"]
             vecs = []
             for s in range(0, len(cont) - 1200 + 1, 600):
                 if mask[s:s + 1200].mean() > 0.30:
@@ -110,14 +112,6 @@ def eval_checkpoint(
     test_unk_ids = [r for r in query_ids if _role_of(r) == "test_unknown"]
     casual_ids = [r for r in query_ids if _role_of(r) == "casual"]
 
-    all_ids = list(dict.fromkeys(gal_ids + probe_ids + val_unk_ids + test_unk_ids + casual_ids))
-    cache = {}
-    for rid in all_ids:
-        p = tensors_dir / f"{rid}.npz"
-        if p.exists():
-            d = np.load(p)
-            cache[rid] = (d["cont"], d["cat"], d["mask"])
-
     scaler = RobustScaler()
     scaler.median_ = ckpt["scaler_med"]
     scaler.iqr_ = ckpt["scaler_iqr"]
@@ -125,11 +119,11 @@ def eval_checkpoint(
     model = m1_small().to(device)
     model.load_state_dict(ckpt["model"])
 
-    g_kept, g_emb = _embed_rids(model, cache, gal_ids, scaler, device)
-    p_kept, p_emb = _embed_rids(model, cache, probe_ids, scaler, device)
-    _, vu_emb = _embed_rids(model, cache, val_unk_ids, scaler, device)
-    _, tu_emb = _embed_rids(model, cache, test_unk_ids, scaler, device)
-    _, cas_emb = _embed_rids(model, cache, casual_ids, scaler, device)
+    g_kept, g_emb = _embed_rids(model, tensors_dir, gal_ids, scaler, device)
+    p_kept, p_emb = _embed_rids(model, tensors_dir, probe_ids, scaler, device)
+    _, vu_emb = _embed_rids(model, tensors_dir, val_unk_ids, scaler, device)
+    _, tu_emb = _embed_rids(model, tensors_dir, test_unk_ids, scaler, device)
+    _, cas_emb = _embed_rids(model, tensors_dir, casual_ids, scaler, device)
 
     res = evaluate_o1_embeddings(
         g_emb,

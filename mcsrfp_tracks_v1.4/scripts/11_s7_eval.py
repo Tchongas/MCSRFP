@@ -33,7 +33,7 @@ from mcsrfp.models import m1_small  # noqa: E402
 
 def _embed_runs_and_windows(
     model,
-    cache: dict,
+    tensors_dir: Path,
     rids: list[str],
     scaler: RobustScaler,
     device: torch.device,
@@ -46,9 +46,11 @@ def _embed_runs_and_windows(
     win_embs: dict[str, np.ndarray] = {}
     with torch.no_grad():
         for rid in rids:
-            if rid not in cache:
+            p = tensors_dir / f"{rid}.npz"
+            if not p.exists():
                 continue
-            cont, cat, mask = cache[rid]
+            d = np.load(p)
+            cont, cat, mask = d["cont"], d["cat"], d["mask"]
             vecs = []
             for s in range(0, len(cont) - 1200 + 1, 600):
                 if mask[s:s + 1200].mean() > 0.30:
@@ -116,13 +118,6 @@ def main() -> int:
     casual_ids = [r for r in query_ids if _role_of(r) == "casual"]
 
     all_ids = list(dict.fromkeys(gal_ids + probe_ids + val_unk_ids + test_unk_ids + casual_ids))
-    cache = {}
-    for rid in all_ids:
-        p = tensors_dir / f"{rid}.npz"
-        if p.exists():
-            d = np.load(p)
-            cache[rid] = (d["cont"], d["cat"], d["mask"])
-
     scaler = RobustScaler()
     scaler.median_ = ckpt["scaler_med"]
     scaler.iqr_ = ckpt["scaler_iqr"]
@@ -130,9 +125,9 @@ def main() -> int:
     model = m1_small().to(device)
     model.load_state_dict(ckpt["model"])
 
-    print(f"Embedding {len(cache)} runs on {device}...", flush=True)
+    print(f"Embedding {len(all_ids)} runs on {device} (streaming from disk)...", flush=True)
     run_embs, probe_win_embs = _embed_runs_and_windows(
-        model, cache, all_ids, scaler, device, keep_windows_for=set(probe_ids)
+        model, tensors_dir, all_ids, scaler, device, keep_windows_for=set(probe_ids)
     )
 
     def _pack(ids):

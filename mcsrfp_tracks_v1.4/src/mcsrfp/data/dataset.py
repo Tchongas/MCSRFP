@@ -14,6 +14,9 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+from pathlib import Path
+
 import numpy as np
 
 from ..features.tensorize import CAMERA_VELOCITY_IDX, CAT_CHANNELS, CAT_UNKNOWN, load_tensor
@@ -59,7 +62,8 @@ class WindowDataset:
                  window: int = WINDOW, hop: int = HOP,
                  max_masked_frac: float = MAX_MASKED_FRAC,
                  scaler: RobustScaler | None = None, seed: int = 42,
-                 augment_noise: bool = False, augment_sens: bool = False):
+                 augment_noise: bool = False, augment_sens: bool = False,
+                 max_cache: int | None = None):
         assert mode in ("train", "eval")
         self.mode, self.window, self.hop = mode, window, hop
         self.max_masked_frac = max_masked_frac
@@ -68,28 +72,53 @@ class WindowDataset:
         self.augment_noise = augment_noise
         self.augment_sens = augment_sens
         self.epoch = 0
+        self.tensors_dir = Path(tensors_dir)
+        self.max_cache = max_cache
 
         self.players: list[str] = []
         self.runs: dict[str, list[str]] = {}
-        self.cache: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self.run_lengths: dict[str, int] = {}
+        self.cache: OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
         for r in run_rows:
             rid, pid = r["run_id"], r["player_pseudo_id"]
-            try:
-                t = load_tensor(tensors_dir / f"{rid}.npz")
-            except FileNotFoundError:
-                continue
-            if len(t[0]) < window:
-                continue  # runs shorter than a window can never be sampled
-            self.cache[rid] = t
-            self.runs.setdefault(pid, []).append(rid)
+            p = self.tensors_dir / f"{rid}.npz"
+            if max_cache is not None and "n_ticks_kept" in r:
+                n_ticks = int(r["n_ticks_kept"])
+                if n_ticks < window or not p.exists():
+                    continue
+                self.run_lengths[rid] = n_ticks
+                self.runs.setdefault(pid, []).append(rid)
+            else:
+                try:
+                    t = load_tensor(p)
+                except FileNotFoundError:
+                    continue
+                if len(t[0]) < window:
+                    continue  # runs shorter than a window can never be sampled
+                self.run_lengths[rid] = len(t[0])
+                self.cache[rid] = t
+                if max_cache is not None and len(self.cache) > max_cache:
+                    self.cache.popitem(last=False)
+                self.runs.setdefault(pid, []).append(rid)
         self.players = sorted(self.runs)
+
+    def _get(self, rid: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if rid in self.cache:
+            if self.max_cache is not None:
+                self.cache.move_to_end(rid)
+            return self.cache[rid]
+        t = load_tensor(self.tensors_dir / f"{rid}.npz")
+        self.cache[rid] = t
+        if self.max_cache is not None and len(self.cache) > self.max_cache:
+            self.cache.popitem(last=False)
+        return t
 
     # ---- sizes ----
     def _eval_windows(self):
         out = []
         for pid in self.players:
             for rid in self.runs[pid]:
-                cont, cat, mask = self.cache[rid]
+                cont, cat, mask = self._get(rid)
                 for s in range(0, len(cont) - self.window + 1, self.hop):
                     if mask[s:s + self.window].mean() <= self.max_masked_frac:
                         out.append((pid, rid, s))
@@ -98,7 +127,7 @@ class WindowDataset:
     def __len__(self) -> int:
         if self.mode == "eval":
             return len(self._eval_windows())
-        return sum(len(self.cache[rid][0]) // self.window
+        return sum(self.run_lengths[rid] // self.window
                    for p in self.players for rid in self.runs[p])
 
     def set_epoch(self, epoch: int) -> None:
@@ -106,7 +135,7 @@ class WindowDataset:
 
     # ---- batch building ----
     def _crop(self, pid: str, rid: str, start: int, rng: np.random.Generator):
-        cont, cat, mask = self.cache[rid]
+        cont, cat, mask = self._get(rid)
         w = cont[start:start + self.window]
         if mask[start:start + self.window].mean() > self.max_masked_frac:
             return None
@@ -128,14 +157,17 @@ class WindowDataset:
         for _ in range(64):
             pid = self.players[rng.integers(len(self.players))]
             rid = self.runs[pid][rng.integers(len(self.runs[pid]))]
-            n = len(self.cache[rid][0])
+            cont, _, _ = self._get(rid)
+            n = len(cont)
+            if n < self.window:
+                continue
             item = self._crop(pid, rid, int(rng.integers(n - self.window + 1)), rng)
             if item is not None:
                 return item
         # extremely masked run pool: fall back to a fixed first window of any run
         rid = self.runs[self.players[0]][0]
         return self._crop(self.players[0], rid, 0, rng) or (
-            np.zeros((self.window, 18), np.float32), self.cache[rid][1][:self.window], 0)
+            np.zeros((self.window, 18), np.float32), self._get(rid)[1][:self.window], 0)
 
     # ---- helpers ----
     @staticmethod

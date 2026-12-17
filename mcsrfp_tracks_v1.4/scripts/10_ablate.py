@@ -38,7 +38,7 @@ from mcsrfp.models import m1_small  # noqa: E402
 
 def _embed_with_transform(
     model,
-    cache: dict,
+    tensors_dir: Path,
     rids: list[str],
     scaler: RobustScaler,
     device: torch.device,
@@ -49,9 +49,11 @@ def _embed_with_transform(
     kept, embs = [], []
     with torch.no_grad():
         for rid in rids:
-            if rid not in cache:
+            p = tensors_dir / f"{rid}.npz"
+            if not p.exists():
                 continue
-            cont, cat, mask = cache[rid]
+            d = np.load(p)
+            cont, cat, mask = d["cont"], d["cat"], d["mask"]
             vecs = []
             for s in range(0, len(cont) - 1200 + 1, 600):
                 if mask[s:s + 1200].mean() > 0.30:
@@ -108,14 +110,6 @@ def run_perturb(args) -> int:
     val_unk_ids = [r for r in query_ids if _role_of(r) == "val_unknown"]
     test_unk_ids = [r for r in query_ids if _role_of(r) == "test_unknown"]
 
-    all_ids = list(dict.fromkeys(gal_ids + probe_ids + val_unk_ids + test_unk_ids))
-    cache = {}
-    for rid in all_ids:
-        p = tensors_dir / f"{rid}.npz"
-        if p.exists():
-            d = np.load(p)
-            cache[rid] = (d["cont"], d["cat"], d["mask"])
-
     scaler = RobustScaler()
     scaler.median_ = ckpt["scaler_med"]
     scaler.iqr_ = ckpt["scaler_iqr"]
@@ -124,13 +118,13 @@ def run_perturb(args) -> int:
     model.load_state_dict(ckpt["model"])
 
     # Gallery is always unperturbed (test-time perturbation acts on queries, SPEC 9.2 #2)
-    g_kept, g_emb = _embed_with_transform(model, cache, gal_ids, scaler, device)
+    g_kept, g_emb = _embed_with_transform(model, tensors_dir, gal_ids, scaler, device)
     g_pids = m.loc[g_kept, "player_pseudo_id"].to_numpy()
 
     def _eval_arm(name: str, fn):
-        p_kept, p_emb = _embed_with_transform(model, cache, probe_ids, scaler, device, fn)
-        _, vu_emb = _embed_with_transform(model, cache, val_unk_ids, scaler, device, fn)
-        _, tu_emb = _embed_with_transform(model, cache, test_unk_ids, scaler, device, fn)
+        p_kept, p_emb = _embed_with_transform(model, tensors_dir, probe_ids, scaler, device, fn)
+        _, vu_emb = _embed_with_transform(model, tensors_dir, val_unk_ids, scaler, device, fn)
+        _, tu_emb = _embed_with_transform(model, tensors_dir, test_unk_ids, scaler, device, fn)
         res = evaluate_o1_embeddings(
             g_emb, g_pids, p_emb, m.loc[p_kept, "player_pseudo_id"].to_numpy(),
             vu_emb, tu_emb, n_boot=args.n_boot, seed=42,
