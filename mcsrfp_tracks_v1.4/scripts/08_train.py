@@ -79,6 +79,10 @@ def main() -> int:
     ap.add_argument("--epochs", type=int, default=EPOCHS)
     ap.add_argument("--eval-every", type=int, default=1,
                     help="run validation every N epochs (early-stop patience counts evals)")
+    ap.add_argument("--steps-per-epoch", type=int, default=None,
+                    help="cap optimizer steps per epoch (default: len(ds)//BATCH)")
+    ap.add_argument("--max-cache", type=int, default=8000,
+                    help="max runs held in RAM LRU cache (0 = unlimited)")
     ap.add_argument("--keep-groups", nargs="+", default=None,
                     help="S6 ablation: train using only these signal groups")
     ap.add_argument("--drop-groups", nargs="+", default=None,
@@ -112,9 +116,10 @@ def main() -> int:
     rows = [{"run_id": r, "player_pseudo_id": m.loc[r, "player_pseudo_id"],
              "n_ticks_kept": int(m.loc[r, "n_ticks_kept"])}
             for r in by_role["train"]]
+    max_cache = None if args.max_cache == 0 else args.max_cache
     ds = WindowDataset(rows, tensors, mode="train", seed=seed,
                        augment_noise=not args.no_aug, augment_sens=not args.no_aug,
-                       max_cache=3000)
+                       max_cache=max_cache)
     # Fit RobustScaler on a deterministic sample of up to 500 training runs (<400 MB RAM)
     all_tr_rids = [r for p in ds.players for r in ds.runs[p]]
     fit_rng = np.random.default_rng(seed)
@@ -129,7 +134,7 @@ def main() -> int:
     del fit_conts, fit_masks
     ds.scaler = scaler
     print(f"ready: {len(ds.players)} players, {len(all_tr_rids)} train runs, "
-          f"{len(ds)} windows/epoch (LRU cache=3000)", flush=True)
+          f"{len(ds)} windows/epoch (LRU cache={max_cache})", flush=True)
 
     suffix = f"-{args.tag}" if args.tag else ""
     out_dir = ROOT / "runs" / f"{date.today()}-m1small-f{k}-s{seed}{suffix}"
@@ -151,7 +156,7 @@ def main() -> int:
     opt = torch.optim.AdamW([
         {"params": decay, "weight_decay": 1e-4},
         {"params": nodecay, "weight_decay": 0.0}], lr=0.0)
-    steps_per_epoch = len(ds) // BATCH
+    steps_per_epoch = args.steps_per_epoch or (len(ds) // BATCH)
     total_steps = args.epochs * steps_per_epoch
     margin_warmup = 10 * steps_per_epoch
     player_idx = {p: i for i, p in enumerate(ds.players)}
