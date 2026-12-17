@@ -265,6 +265,10 @@ Newest entries at the bottom. Numbers are produced by running code; provenance n
     and `--val-gallery-per-player 10` (caps training-time validation gallery to 10 train
     runs/player instead of re-embedding all ~11k train runs every 3 epochs; full Gate M
     and S7 still use 100% of gallery runs).
+  - Single-thread batch prefetching (`ThreadPoolExecutor(1)` + `pin_memory` + `non_blocking`)
+    overlaps CPU crop assembly with GPU compute using the shared LRU cache (zero extra RAM).
+  - Automatic `fp16` mixed precision (`torch.amp.autocast`) on CUDA sm_70+ (T4/L4/A100);
+    stays `fp32` on Pascal (GTX 1050 Ti sm_61) per SPEC 9.1b.
 - **First 212-player Colab T4 result (fold 0, seed 42, 30 epochs):**
   - `best val_eer = 0.0622` (epoch 26 of 30 — still improving at the tail; 60 epochs
     recommended for final S8 retrain).

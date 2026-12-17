@@ -13,6 +13,7 @@ Never touches probe runs or test_unknown players.
 Logs JSONL + CSV (+ TensorBoard if installed) under runs/<date>-m1small-f<k>-s<seed>/.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import time
@@ -181,35 +182,56 @@ def main() -> int:
         return lr
 
     rng = np.random.default_rng(seed)
+    use_amp = (device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 7)
+    amp_scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    print(f"amp_fp16: {use_amp}", flush=True)
+
+    def _build_batch(idxs):
+        items = [ds[i] for i in idxs]
+        xs, cs = [], []
+        for it in items:
+            c_win, k_win = it[0], WindowDataset.remap_cat(it[1])
+            if args.keep_groups or args.drop_groups:
+                c_win, k_win = apply_channel_mask(
+                    c_win, k_win, keep_groups=args.keep_groups,
+                    drop_groups=args.drop_groups, mode="zero"
+                )
+            xs.append(c_win)
+            cs.append(k_win)
+        X = torch.from_numpy(np.stack(xs)).float()
+        C = torch.from_numpy(np.stack(cs)).long()
+        y = torch.tensor([i[2] for i in items], dtype=torch.long)
+        if device.type == "cuda":
+            X, C, y = X.pin_memory(), C.pin_memory(), y.pin_memory()
+        return X, C, y
+
     step, best_eer, bad_epochs = 0, np.inf, 0
     t_train = time.time()
+    pool = ThreadPoolExecutor(max_workers=1)
     for epoch in range(args.epochs):
         ds.set_epoch(epoch)
         model.train()
         ep_loss, ep_n, t0 = 0.0, 0, time.time()
-        for _ in range(steps_per_epoch):
-            items = [ds[int(rng.integers(len(ds)))] for _ in range(BATCH)]
-            xs, cs = [], []
-            for it in items:
-                c_win, k_win = it[0], WindowDataset.remap_cat(it[1])
-                if args.keep_groups or args.drop_groups:
-                    c_win, k_win = apply_channel_mask(
-                        c_win, k_win, keep_groups=args.keep_groups,
-                        drop_groups=args.drop_groups, mode="zero"
-                    )
-                xs.append(c_win)
-                cs.append(k_win)
-            X = torch.from_numpy(np.stack(xs)).float().to(device)
-            C = torch.from_numpy(np.stack(cs)).long().to(device)
-            y = torch.tensor([i[2] for i in items]).to(device)
+        all_idxs = [[int(rng.integers(len(ds))) for _ in range(BATCH)] for _ in range(steps_per_epoch)]
+        fut = pool.submit(_build_batch, all_idxs[0]) if steps_per_epoch > 0 else None
+        for b_i in range(steps_per_epoch):
+            X, C, y = fut.result()
+            if b_i + 1 < steps_per_epoch:
+                fut = pool.submit(_build_batch, all_idxs[b_i + 1])
+            X = X.to(device, non_blocking=True)
+            C = C.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
             lr = set_lr(step)
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             head.set_step(step)
-            loss = Fn.cross_entropy(head(model(X, C), y, margin_warmup), y)
-            loss.backward()
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                loss = Fn.cross_entropy(head(model(X, C), y, margin_warmup), y)
+            amp_scaler.scale(loss).backward()
+            amp_scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(
                 list(model.parameters()) + list(head.parameters()), 5.0)
-            opt.step()
+            amp_scaler.step(opt)
+            amp_scaler.update()
             ep_loss += loss.item()
             ep_n += 1
             step += 1
