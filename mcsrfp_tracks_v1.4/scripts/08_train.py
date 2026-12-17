@@ -226,7 +226,8 @@ def main() -> int:
             opt.zero_grad(set_to_none=True)
             head.set_step(step)
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                loss = Fn.cross_entropy(head(model(X, C), y, margin_warmup), y)
+                emb = model(X, C)
+            loss = Fn.cross_entropy(head(emb.float(), y, margin_warmup), y)
             amp_scaler.scale(loss).backward()
             amp_scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(
