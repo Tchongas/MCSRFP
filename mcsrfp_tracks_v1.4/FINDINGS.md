@@ -251,3 +251,20 @@ Newest entries at the bottom. Numbers are produced by running code; provenance n
 - `scripts/11_s7_eval.py`: runs the full S7 suite on either `grouped` or `temporal`
   protocol from a frozen checkpoint, writing `report.md` and `results.json`.
 - `tests/test_s7_suite.py`: 3 unit tests passing (112 tests total).
+
+## Colab T4 scaling & speedups (25,581 runs / 212 known players per fold)
+
+- **RAM OOM fixes:**
+  - `RobustScaler.fit` (`dataset.py`): deterministic stride subsampling capped at 2M ticks
+    (~144 MB peak RAM instead of ~27 GB on 10k+ runs).
+  - `WindowDataset` (`dataset.py`): bounded LRU cache (`max_cache`, default `10000` in
+    `08_train.py`) with lazy disk loading; evaluation scripts (`09_gate_m.py`,
+    `10_ablate.py`, `11_s7_eval.py`) stream `.npz` files from disk one at a time.
+- **Training speedups (`08_train.py`):**
+  - `--steps-per-epoch 150` (~19,200 crops/epoch), `--eval-every 3`, `--max-cache 10000`,
+    and `--val-gallery-per-player 10` (caps training-time validation gallery to 10 train
+    runs/player instead of re-embedding all ~11k train runs every 3 epochs; full Gate M
+    and S7 still use 100% of gallery runs).
+- **First 212-player Colab T4 result (fold 0, seed 42, 30 epochs):**
+  - `best val_eer = 0.0622` (epoch 26 of 30 — still improving at the tail; 60 epochs
+    recommended for final S8 retrain).

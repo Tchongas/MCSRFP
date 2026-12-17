@@ -81,8 +81,10 @@ def main() -> int:
                     help="run validation every N epochs (early-stop patience counts evals)")
     ap.add_argument("--steps-per-epoch", type=int, default=None,
                     help="cap optimizer steps per epoch (default: len(ds)//BATCH)")
-    ap.add_argument("--max-cache", type=int, default=8000,
+    ap.add_argument("--max-cache", type=int, default=10000,
                     help="max runs held in RAM LRU cache (0 = unlimited)")
+    ap.add_argument("--val-gallery-per-player", type=int, default=10,
+                    help="max train runs per player for training-time val gallery (0 = all)")
     ap.add_argument("--keep-groups", nargs="+", default=None,
                     help="S6 ablation: train using only these signal groups")
     ap.add_argument("--drop-groups", nargs="+", default=None,
@@ -135,6 +137,12 @@ def main() -> int:
     ds.scaler = scaler
     print(f"ready: {len(ds.players)} players, {len(all_tr_rids)} train runs, "
           f"{len(ds)} windows/epoch (LRU cache={max_cache})", flush=True)
+
+    # Subsample train runs per player for fast training-time val gallery (0 = all)
+    if args.val_gallery_per_player > 0:
+        val_gal_ids = [r for p in ds.players for r in ds.runs[p][:args.val_gallery_per_player]]
+    else:
+        val_gal_ids = by_role["train"]
 
     suffix = f"-{args.tag}" if args.tag else ""
     out_dir = ROOT / "runs" / f"{date.today()}-m1small-f{k}-s{seed}{suffix}"
@@ -209,7 +217,7 @@ def main() -> int:
         eval_epoch = epoch == 0 or (epoch + 1) % args.eval_every == 0 or epoch == args.epochs - 1
         rank1 = val_eer = None
         if eval_epoch:
-            ge = embed_runs(model, tensors, by_role["train"], scaler, device=device,
+            ge = embed_runs(model, tensors, val_gal_ids, scaler, device=device,
                             keep_groups=args.keep_groups, drop_groups=args.drop_groups, cache=ds.cache)
             cents = gallery_centroids(np.stack(list(ge.values())),
                                       np.array([m.loc[r, "player_pseudo_id"] for r in ge]))
