@@ -101,6 +101,8 @@ class WindowDataset:
                     self.cache.popitem(last=False)
                 self.runs.setdefault(pid, []).append(rid)
         self.players = sorted(self.runs)
+        self._train_len = sum(self.run_lengths[rid] // self.window
+                              for p in self.players for rid in self.runs[p])
 
     def _get(self, rid: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if rid in self.cache:
@@ -127,8 +129,7 @@ class WindowDataset:
     def __len__(self) -> int:
         if self.mode == "eval":
             return len(self._eval_windows())
-        return sum(self.run_lengths[rid] // self.window
-                   for p in self.players for rid in self.runs[p])
+        return self._train_len
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch

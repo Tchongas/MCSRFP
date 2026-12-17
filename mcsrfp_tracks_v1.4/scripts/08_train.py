@@ -208,11 +208,12 @@ def main() -> int:
     step, best_eer, bad_epochs = 0, np.inf, 0
     t_train = time.time()
     pool = ThreadPoolExecutor(max_workers=1)
+    n_ds = len(ds)
     for epoch in range(args.epochs):
         ds.set_epoch(epoch)
         model.train()
         ep_loss, ep_n, t0 = 0.0, 0, time.time()
-        all_idxs = [[int(rng.integers(len(ds))) for _ in range(BATCH)] for _ in range(steps_per_epoch)]
+        all_idxs = rng.integers(n_ds, size=(steps_per_epoch, BATCH)).tolist()
         fut = pool.submit(_build_batch, all_idxs[0]) if steps_per_epoch > 0 else None
         for b_i in range(steps_per_epoch):
             X, C, y = fut.result()
