@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from pathlib import Path
+import threading
 
 import numpy as np
 
@@ -79,6 +80,7 @@ class WindowDataset:
         self.runs: dict[str, list[str]] = {}
         self.run_lengths: dict[str, int] = {}
         self.cache: OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+        self._lock = threading.Lock()
         for r in run_rows:
             rid, pid = r["run_id"], r["player_pseudo_id"]
             p = self.tensors_dir / f"{rid}.npz"
@@ -105,15 +107,36 @@ class WindowDataset:
                               for p in self.players for rid in self.runs[p])
 
     def _get(self, rid: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if rid in self.cache:
-            if self.max_cache is not None:
-                self.cache.move_to_end(rid)
-            return self.cache[rid]
+        with self._lock:
+            if rid in self.cache:
+                if self.max_cache is not None:
+                    self.cache.move_to_end(rid)
+                return self.cache[rid]
         t = load_tensor(self.tensors_dir / f"{rid}.npz")
-        self.cache[rid] = t
-        if self.max_cache is not None and len(self.cache) > self.max_cache:
-            self.cache.popitem(last=False)
+        with self._lock:
+            self.cache[rid] = t
+            if self.max_cache is not None and len(self.cache) > self.max_cache:
+                self.cache.popitem(last=False)
         return t
+
+    def raw_item(self, _idx: int) -> tuple[np.ndarray, np.ndarray, int]:
+        """Fast raw (float16 cont, int16 cat, label) slice for GPU-side scaling/aug."""
+        rng = np.random.default_rng((self.seed, self.epoch, _idx))
+        for _ in range(64):
+            pi = int(rng.integers(len(self.players)))
+            pid = self.players[pi]
+            rlist = self.runs[pid]
+            rid = rlist[int(rng.integers(len(rlist)))]
+            cont, cat, mask = self._get(rid)
+            n = len(cont)
+            if n < self.window:
+                continue
+            start = int(rng.integers(n - self.window + 1))
+            if mask[start:start + self.window].mean() <= self.max_masked_frac:
+                return cont[start:start + self.window], cat[start:start + self.window], pi
+        rid = self.runs[self.players[0]][0]
+        cont, cat, _ = self._get(rid)
+        return cont[:self.window], cat[:self.window], 0
 
     # ---- sizes ----
     def _eval_windows(self):

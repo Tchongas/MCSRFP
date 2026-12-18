@@ -34,10 +34,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from mcsrfp.data.dataset import RobustScaler, WindowDataset  # noqa: E402
 from mcsrfp.data.manifest import manifest_hash  # noqa: E402
-from mcsrfp.eval.ablate import apply_channel_mask  # noqa: E402
+from mcsrfp.eval.ablate import SIGNAL_GROUPS, apply_channel_mask  # noqa: E402
 from mcsrfp.eval.embed_eval import fast_embed_runs  # noqa: E402
 from mcsrfp.eval.openset import cosine_scores, eer, gallery_centroids  # noqa: E402
-from mcsrfp.features.tensorize import load_tensor  # noqa: E402
+from mcsrfp.features.tensorize import CAMERA_VELOCITY_IDX, CAT_CHANNELS, CAT_UNKNOWN, load_tensor  # noqa: E402
 from mcsrfp.models import AAMHead, m1_small  # noqa: E402
 
 BATCH, EPOCHS, PATIENCE = 128, 60, 8
@@ -176,42 +176,56 @@ def main() -> int:
     print("Epoch   |  loss  |    lr    | val_r1 | val_eer |  time  | status", flush=True)
     print("--------+--------+----------+--------+---------+--------+-------", flush=True)
 
+    # GPU-side scaler, categorical unknown indices, and optional ablation masks
+    med_t = torch.from_numpy(scaler.median_.astype(np.float32)).to(device).view(1, 1, -1)
+    iqr_t = torch.from_numpy(scaler.iqr_.astype(np.float32)).to(device).view(1, 1, -1)
+    cat_unk_t = torch.tensor([CAT_UNKNOWN[c] for c in CAT_CHANNELS], dtype=torch.long, device=device).view(1, 1, -1)
+    drop_cont_idx, drop_cat_idx = [], []
+    if args.keep_groups is not None:
+        dropped = [g for g in SIGNAL_GROUPS if g not in args.keep_groups]
+    elif args.drop_groups is not None:
+        dropped = list(args.drop_groups)
+    else:
+        dropped = []
+    for g in dropped:
+        drop_cont_idx.extend(SIGNAL_GROUPS[g]["cont"])
+        drop_cat_idx.extend(SIGNAL_GROUPS[g]["cat"])
+
     def _build_batch(idxs):
-        items = [ds[i] for i in idxs]
-        xs, cs = [], []
-        for it in items:
-            c_win, k_win = it[0], WindowDataset.remap_cat(it[1])
-            if args.keep_groups or args.drop_groups:
-                c_win, k_win = apply_channel_mask(
-                    c_win, k_win, keep_groups=args.keep_groups,
-                    drop_groups=args.drop_groups, mode="zero"
-                )
-            xs.append(c_win)
-            cs.append(k_win)
-        X = torch.from_numpy(np.stack(xs)).float()
-        C = torch.from_numpy(np.stack(cs)).long()
-        y = torch.tensor([i[2] for i in items], dtype=torch.long)
+        items = [ds.raw_item(i) for i in idxs]
+        X = torch.from_numpy(np.stack([it[0] for it in items]))
+        C = torch.from_numpy(np.stack([it[1] for it in items]))
+        y = torch.tensor([it[2] for it in items], dtype=torch.long)
         if device.type == "cuda":
             X, C, y = X.pin_memory(), C.pin_memory(), y.pin_memory()
         return X, C, y
 
     step, best_eer, bad_epochs = 0, np.inf, 0
     t_train = time.time()
-    pool = ThreadPoolExecutor(max_workers=1)
+    pool = ThreadPoolExecutor(max_workers=2)
     n_ds = len(ds)
     for epoch in range(args.epochs):
         ds.set_epoch(epoch)
         model.train()
         ep_loss, ep_n, t0 = 0.0, 0, time.time()
         all_idxs = rng.integers(n_ds, size=(steps_per_epoch, args.batch)).tolist()
-        fut = pool.submit(_build_batch, all_idxs[0]) if steps_per_epoch > 0 else None
+        prefetch = [pool.submit(_build_batch, all_idxs[i]) for i in range(min(2, steps_per_epoch))]
         for b_i in range(steps_per_epoch):
-            X, C, y = fut.result()
-            if b_i + 1 < steps_per_epoch:
-                fut = pool.submit(_build_batch, all_idxs[b_i + 1])
-            X = X.to(device, non_blocking=True)
-            C = C.to(device, non_blocking=True)
+            X, C, y = prefetch.pop(0).result()
+            if b_i + 2 < steps_per_epoch:
+                prefetch.append(pool.submit(_build_batch, all_idxs[b_i + 2]))
+            X = (X.to(device, non_blocking=True).float() - med_t) / iqr_t
+            C = C.to(device, non_blocking=True).long()
+            C = torch.where((C < 0) | (C >= cat_unk_t), cat_unk_t, C)
             y = y.to(device, non_blocking=True)
+            if not args.no_aug:
+                X = X + torch.randn_like(X) * 0.02
+                scale = torch.empty((X.shape[0], 1, 1), device=device).uniform_(0.8, 1.25)
+                X[:, :, CAMERA_VELOCITY_IDX] = X[:, :, CAMERA_VELOCITY_IDX] * scale
+            if drop_cont_idx:
+                X[:, :, drop_cont_idx] = 0.0
+            for j in drop_cat_idx:
+                C[:, :, j] = CAT_UNKNOWN[CAT_CHANNELS[j]]
             lr = set_lr(step)
             opt.zero_grad(set_to_none=True)
             head.set_step(step)

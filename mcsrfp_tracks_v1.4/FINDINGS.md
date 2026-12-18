@@ -274,3 +274,23 @@ Newest entries at the bottom. Numbers are produced by running code; provenance n
 - **First 212-player Colab T4 result (fold 0, seed 42, 30 epochs):**
   - `best val_eer = 0.0622` (epoch 26 of 30 — still improving at the tail; 60 epochs
     recommended for final S8 retrain).
+
+## S5c (Gate M PASS) & S6 Perturbation Results — manifest `cb2e7b077b91` (33,493 runs)
+
+- **Dataset snapshot:** 33,493 runs / 625 players (340 eligible with ≥20 usable runs:
+  244 known, 62 `test_unknown`, 34 `val_unknown`, plus 285 casual in fold 0).
+- **Gate M (`09_gate_m.py`, 3 seeds: 42, 43, 44; 30 epochs; commit `86e984b`):** **PASS** on all 5 checks:
+  - Rank-1: **99.61%–99.63%** (95% CI `99.4%–99.8%`; chance `0.41%`); Rank-5: **99.89%–99.91%**.
+  - Open-set EER (`test_unknown` strangers): **3.46%–4.73%** (threshold `<= 35%`); pooled EER: **0.36%–0.46%**.
+  - DIR@1%FAR: **50.9%–81.4%** (at `val_unknown`-calibrated threshold, where `test_unknown` FAR was `0.00%–0.02%`).
+  - R1 check (excluding R1 > 100 ticks): virtually identical (`EER 0.0340–0.0470`), confirming tick regressions do not distort results.
+  - Seed stability: EER spread **1.27 pts** (threshold `<= 10 pts`).
+- **S6 Perturbation & Controls (`10_ablate.py --mode perturb`, seed 42):**
+  - `no_setup` (drop `render_distance`): Rank-1 **99.56%**, EER **4.59%** (+0.04 pts vs full) — confirms TCN is **not** a setup shortcut (`setup_only` = 0.35% rank-1).
+  - `shuffle_time`: Rank-1 drops to **2.98%**, EER **96.08%** — confirms genuine temporal modeling.
+  - `sens_scale_test` (0.5×–2.0× query camera scaling): Rank-1 **99.59%**, EER **5.21%** (+0.66 pts) — confirms robustness to mouse sensitivity changes.
+  - Core behavioral pillars (largest drop when zeroed/shuffled): `actions` (`dDIR -0.66`, `dEER +0.74`), `state` (`dDIR -0.65`, `dEER +0.83`), `camera` (`dDIR -0.53/-0.63`, `dEER +0.51/+0.79`), `inventory_ui` (`dDIR -0.53`, `dEER +0.47`). Moderate: `movement` (`dDIR -0.24`, `dEER +0.05`). Minimal: `context` (`dEER +0.008/0.000`) and `setup` (`dEER +0.0004`).
+- **Further optimizations & tooling added:**
+  - Cached `WindowDataset.__len__` (fixed 284M dict lookups/epoch bottleneck).
+  - Shared `fast_embed_runs()` (`batch=512`, cross-run batching + `fp16` AMP) across `08_train`, `09_gate_m`, `10_ablate`, `11_s7_eval`; query-run RAM caching in `10_ablate.py`; `--batch 256` + `--tag 60ep` in `colab_runner.ipynb`; 23-channel individual mechanic ablation (`--mode channels`); cleaner console logs across all 4 scripts.
+  - Moved `RobustScaler`, Gaussian noise (`sigma=0.02`), camera-velocity scaling (`U[0.8, 1.25]`), categorical remapping (`remap_cat`), and ablation channel masking onto the GPU in `08_train.py`, paired with thread-safe `WindowDataset.raw_item()` and 2-thread prefetching (`ThreadPoolExecutor(2)`).
