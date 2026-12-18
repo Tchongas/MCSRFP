@@ -15,10 +15,14 @@ Logs JSONL + CSV (+ TensorBoard if installed) under runs/<date>-m1small-f<k>-s<s
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import sys
 import time
 from datetime import date
 from pathlib import Path
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+os.environ.setdefault("ABSL_MIN_LOG_LEVEL", "3")
 
 import numpy as np
 import pandas as pd
@@ -31,6 +35,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from mcsrfp.data.dataset import RobustScaler, WindowDataset  # noqa: E402
 from mcsrfp.data.manifest import manifest_hash  # noqa: E402
 from mcsrfp.eval.ablate import apply_channel_mask  # noqa: E402
+from mcsrfp.eval.embed_eval import fast_embed_runs  # noqa: E402
 from mcsrfp.eval.openset import cosine_scores, eer, gallery_centroids  # noqa: E402
 from mcsrfp.features.tensorize import load_tensor  # noqa: E402
 from mcsrfp.models import AAMHead, m1_small  # noqa: E402
@@ -38,39 +43,18 @@ from mcsrfp.models import AAMHead, m1_small  # noqa: E402
 BATCH, EPOCHS, PATIENCE = 128, 60, 8
 
 
-def embed_runs(model, tensors_dir, rids, scaler, batch=256, device="cpu",
+def embed_runs(model, tensors_dir, rids, scaler, batch=512, device="cpu",
                keep_groups=None, drop_groups=None, cache=None):
-    model.eval()
-    out = {}
-    with torch.no_grad():
-        for rid in rids:
-            if cache is not None and rid in cache:
-                cont, cat, mask = cache[rid]
-            else:
-                p = tensors_dir / f"{rid}.npz"
-                if not p.exists():
-                    continue
-                cont, cat, mask = load_tensor(p)
-            vecs = []
-            for s in range(0, len(cont) - 1200 + 1, 600):
-                if mask[s:s + 1200].mean() > 0.30:
-                    continue
-                c_win = scaler.transform(cont[s:s + 1200])
-                k_win = WindowDataset.remap_cat(cat[s:s + 1200])
-                if keep_groups or drop_groups:
-                    c_win, k_win = apply_channel_mask(
-                        c_win, k_win, keep_groups=keep_groups, drop_groups=drop_groups, mode="zero"
-                    )
-                vecs.append((c_win, k_win))
-            if not vecs:
-                continue
-            es = []
-            for i in range(0, len(vecs), batch):
-                X = torch.from_numpy(np.stack([v[0] for v in vecs[i:i + batch]])).float().to(device)
-                C = torch.from_numpy(np.stack([v[1] for v in vecs[i:i + batch]])).long().to(device)
-                es.append(model(X, C))
-            out[rid] = Fn.normalize(torch.cat(es).mean(0), dim=0).cpu().numpy()
-    return out
+    tf = None
+    if keep_groups or drop_groups:
+        tf = lambda c, k: apply_channel_mask(
+            c, k, keep_groups=keep_groups, drop_groups=drop_groups, mode="zero"
+        )
+    embs, _ = fast_embed_runs(
+        model, tensors_dir, rids, scaler, torch.device(device),
+        batch=batch, transform_fn=tf, cache=cache,
+    )
+    return embs
 
 
 def main() -> int:
@@ -78,6 +62,7 @@ def main() -> int:
     ap.add_argument("--fold", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--epochs", type=int, default=EPOCHS)
+    ap.add_argument("--batch", type=int, default=BATCH, help="training batch size (default 128)")
     ap.add_argument("--eval-every", type=int, default=1,
                     help="run validation every N epochs (early-stop patience counts evals)")
     ap.add_argument("--steps-per-epoch", type=int, default=None,
@@ -100,7 +85,9 @@ def main() -> int:
     device = torch.device(args.device)
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
-    print(f"device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    print(f"\n=== [08_train] M1-small | fold={k} seed={seed} epochs={args.epochs} | {device} ({gpu_name}) ===",
+          flush=True)
 
     tensors = ROOT / "data" / "tensors" / manifest_hash(ROOT / "data" / "manifest.parquet")[:12]
     manifest = pd.read_parquet(ROOT / "data" / "manifest.parquet")
@@ -165,7 +152,7 @@ def main() -> int:
     opt = torch.optim.AdamW([
         {"params": decay, "weight_decay": 1e-4},
         {"params": nodecay, "weight_decay": 0.0}], lr=0.0)
-    steps_per_epoch = args.steps_per_epoch or (len(ds) // BATCH)
+    steps_per_epoch = args.steps_per_epoch or (len(ds) // args.batch)
     total_steps = args.epochs * steps_per_epoch
     margin_warmup = 10 * steps_per_epoch
     player_idx = {p: i for i, p in enumerate(ds.players)}
@@ -184,7 +171,10 @@ def main() -> int:
     rng = np.random.default_rng(seed)
     use_amp = (device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 7)
     amp_scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    print(f"amp_fp16: {use_amp}", flush=True)
+    print(f"config: steps/ep={steps_per_epoch} eval_every={args.eval_every} "
+          f"amp_fp16={use_amp} out={out_dir.name}", flush=True)
+    print("Epoch   |  loss  |    lr    | val_r1 | val_eer |  time  | status", flush=True)
+    print("--------+--------+----------+--------+---------+--------+-------", flush=True)
 
     def _build_batch(idxs):
         items = [ds[i] for i in idxs]
@@ -213,7 +203,7 @@ def main() -> int:
         ds.set_epoch(epoch)
         model.train()
         ep_loss, ep_n, t0 = 0.0, 0, time.time()
-        all_idxs = rng.integers(n_ds, size=(steps_per_epoch, BATCH)).tolist()
+        all_idxs = rng.integers(n_ds, size=(steps_per_epoch, args.batch)).tolist()
         fut = pool.submit(_build_batch, all_idxs[0]) if steps_per_epoch > 0 else None
         for b_i in range(steps_per_epoch):
             X, C, y = fut.result()
@@ -262,7 +252,6 @@ def main() -> int:
                "epoch_s": round(time.time() - t0, 1), "margin": head.current_margin(margin_warmup)}
         if device.type == "cuda":
             rec["gpu_mb"] = round(torch.cuda.max_memory_allocated() / 2**20)
-        print(json.dumps(rec), flush=True)
         log_f.write(json.dumps(rec) + "\n")
         log_f.flush()
         if tb:
@@ -270,20 +259,29 @@ def main() -> int:
                 if rec[key] is not None:
                     tb.add_scalar(key, rec[key], epoch)
             tb.flush()
-        if not eval_epoch:
-            continue
-        if val_eer < best_eer:
-            best_eer, bad_epochs = val_eer, 0
-            torch.save({"model": model.state_dict(), "head": head.state_dict(),
-                        "epoch": epoch, "val_eer": val_eer, "scaler_med": scaler.median_,
-                        "scaler_iqr": scaler.iqr_, "players": ds.players},
-                       out_dir / "best.pt")
-        else:
-            bad_epochs += 1
-            if bad_epochs >= PATIENCE:
-                print(f"early stop at epoch {epoch} (best val_eer {best_eer:.4f})")
-                break
-    print(f"done: best val_eer {best_eer:.4f}, total {time.time() - t_train:.0f}s -> {out_dir}")
+        status = ""
+        if eval_epoch:
+            if val_eer < best_eer:
+                best_eer, bad_epochs = val_eer, 0
+                status = "*BEST"
+                torch.save({"model": model.state_dict(), "head": head.state_dict(),
+                            "epoch": epoch, "val_eer": val_eer, "scaler_med": scaler.median_,
+                            "scaler_iqr": scaler.iqr_, "players": ds.players},
+                           out_dir / "best.pt")
+            else:
+                bad_epochs += 1
+                status = f"wait({bad_epochs}/{PATIENCE})"
+        r1_s = f"{rank1 * 100:5.1f}%" if rank1 is not None else "   -- "
+        eer_s = f"{val_eer * 100:6.2f}%" if val_eer is not None else "    -- "
+        print(f"{epoch + 1:2d}/{args.epochs:<4d} | {rec['loss']:6.3f} | {lr:8.2e} | {r1_s} | {eer_s} | "
+              f"{rec['epoch_s']:5.1f}s | {status}", flush=True)
+        if eval_epoch and bad_epochs >= PATIENCE:
+            print(f"Early stop at epoch {epoch + 1} (best val_eer={best_eer * 100:.2f}%)", flush=True)
+            break
+    pool.shutdown(wait=False)
+    tot_m = (time.time() - t_train) / 60.0
+    print(f"=== [08_train] DONE | best val_eer={best_eer * 100:.2f}% | {tot_m:.1f} min | saved -> {out_dir} ===\n",
+          flush=True)
     return 0
 
 

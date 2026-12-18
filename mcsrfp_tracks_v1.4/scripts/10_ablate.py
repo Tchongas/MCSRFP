@@ -25,15 +25,30 @@ sys.path.insert(0, str(ROOT / "src"))
 from mcsrfp.data.dataset import RobustScaler, WindowDataset  # noqa: E402
 from mcsrfp.data.manifest import manifest_hash  # noqa: E402
 from mcsrfp.eval.ablate import (  # noqa: E402
+    ALL_CHANNELS,
     SIGNAL_GROUPS,
     ablation_verdict,
     apply_channel_mask,
     apply_control_transform,
+    apply_single_channel_mask,
+    channel_group,
     feature_icc_anova,
     group_n_channels,
 )
-from mcsrfp.eval.embed_eval import evaluate_o1_embeddings  # noqa: E402
+from mcsrfp.eval.embed_eval import evaluate_o1_embeddings, fast_embed_runs  # noqa: E402
 from mcsrfp.models import m1_small  # noqa: E402
+
+
+def _load_query_cache(tensors_dir: Path, rids: list[str]) -> dict:
+    """Preload only query runs (probe + val_unk + test_unk) once in RAM (~1.5-2.5 GB)
+    so multi-arm perturbations never re-read .npz files from disk."""
+    cache = {}
+    for rid in dict.fromkeys(rids):
+        p = tensors_dir / f"{rid}.npz"
+        if p.exists():
+            d = np.load(p)
+            cache[rid] = (d["cont"], d["cat"], d["mask"])
+    return cache
 
 
 def _embed_with_transform(
@@ -43,38 +58,17 @@ def _embed_with_transform(
     scaler: RobustScaler,
     device: torch.device,
     transform_fn=None,
-    batch: int = 256,
+    batch: int = 512,
+    cache: dict | None = None,
 ) -> tuple[list[str], np.ndarray]:
-    model.eval()
-    kept, embs = [], []
-    with torch.no_grad():
-        for rid in rids:
-            p = tensors_dir / f"{rid}.npz"
-            if not p.exists():
-                continue
-            d = np.load(p)
-            cont, cat, mask = d["cont"], d["cat"], d["mask"]
-            vecs = []
-            for s in range(0, len(cont) - 1200 + 1, 600):
-                if mask[s:s + 1200].mean() > 0.30:
-                    continue
-                c_win = scaler.transform(cont[s:s + 1200])
-                k_win = WindowDataset.remap_cat(cat[s:s + 1200])
-                if transform_fn is not None:
-                    c_win, k_win = transform_fn(c_win, k_win)
-                vecs.append((c_win, k_win))
-            if not vecs:
-                continue
-            es = []
-            for i in range(0, len(vecs), batch):
-                X = torch.from_numpy(np.stack([v[0] for v in vecs[i:i + batch]])).float().to(device)
-                C = torch.from_numpy(np.stack([v[1] for v in vecs[i:i + batch]])).long().to(device)
-                es.append(model(X, C))
-            kept.append(rid)
-            embs.append(Fn.normalize(torch.cat(es).mean(0), dim=0).cpu().numpy())
-    if not embs:
+    embs, _ = fast_embed_runs(
+        model, tensors_dir, rids, scaler, device,
+        batch=batch, transform_fn=transform_fn, cache=cache,
+    )
+    kept = [r for r in rids if r in embs]
+    if not kept:
         return [], np.empty((0, 64), dtype=np.float32)
-    return kept, np.stack(embs)
+    return kept, np.stack([embs[r] for r in kept])
 
 
 def run_perturb(args) -> int:
@@ -117,19 +111,26 @@ def run_perturb(args) -> int:
     model = m1_small().to(device)
     model.load_state_dict(ckpt["model"])
 
+    print(f"\n=== [10_ablate | perturb] fold={args.fold} | ckpt={ckpt_path.parent.name} ===", flush=True)
     # Gallery is always unperturbed (test-time perturbation acts on queries, SPEC 9.2 #2)
     g_kept, g_emb = _embed_with_transform(model, tensors_dir, gal_ids, scaler, device)
     g_pids = m.loc[g_kept, "player_pseudo_id"].to_numpy()
+    q_cache = _load_query_cache(tensors_dir, probe_ids + val_unk_ids + test_unk_ids)
+    print(f"  cached {len(q_cache)} query runs in RAM for fast multi-arm perturbation", flush=True)
+    total_arms = len(cfg["test_time_controls"]) + 2 * len(cfg["groups"])
+    arm_i = [0]
 
     def _eval_arm(name: str, fn):
-        p_kept, p_emb = _embed_with_transform(model, tensors_dir, probe_ids, scaler, device, fn)
-        _, vu_emb = _embed_with_transform(model, tensors_dir, val_unk_ids, scaler, device, fn)
-        _, tu_emb = _embed_with_transform(model, tensors_dir, test_unk_ids, scaler, device, fn)
+        arm_i[0] += 1
+        p_kept, p_emb = _embed_with_transform(model, tensors_dir, probe_ids, scaler, device, fn, cache=q_cache)
+        _, vu_emb = _embed_with_transform(model, tensors_dir, val_unk_ids, scaler, device, fn, cache=q_cache)
+        _, tu_emb = _embed_with_transform(model, tensors_dir, test_unk_ids, scaler, device, fn, cache=q_cache)
         res = evaluate_o1_embeddings(
             g_emb, g_pids, p_emb, m.loc[p_kept, "player_pseudo_id"].to_numpy(),
             vu_emb, tu_emb, n_boot=args.n_boot, seed=42,
         )
-        print(f"arm {name}: r1={res['rank1']:.4f} eer={res['eer_strangers']:.4f} dir1={res['dir1']:.4f}",
+        print(f"  [{arm_i[0]:2d}/{total_arms}] {name:24s} | r1={res['rank1']*100:5.1f}% | "
+              f"EER={res['eer_strangers']*100:5.2f}% | DIR@1%={res['dir1']*100:5.1f}%",
               flush=True)
         return res
 
@@ -224,10 +225,118 @@ def run_icc(args) -> int:
     return 0
 
 
+def run_channels(args) -> int:
+    """Per-channel (23 individual mechanics) drop-one & only-one perturbation report."""
+    ckpt_path = Path(args.ckpt) if Path(args.ckpt).is_absolute() else ROOT / args.ckpt
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+
+    m_path = ROOT / args.manifest
+    m_hash = manifest_hash(m_path)
+    tensors_dir = ROOT / "data" / "tensors" / m_hash[:12]
+    manifest = pd.read_parquet(m_path)
+    m = manifest.set_index("run_id")
+    players = pd.read_parquet(ROOT / args.protocol / "players.parquet")
+    runs = pd.read_parquet(ROOT / args.protocol / "runs.parquet")
+    pf = players[players.fold == args.fold].set_index("player_pseudo_id")
+    rf = runs[runs.fold == args.fold]
+
+    known = set(pf.index[pf.role == "known"])
+    if set(ckpt["players"]) != known:
+        raise ValueError(
+            f"Checkpoint players ({len(ckpt['players'])}) != fold {args.fold} known ({len(known)})"
+        )
+
+    def _role_of(rid: str) -> str:
+        p = m.loc[rid, "player_pseudo_id"]
+        return pf.loc[p, "role"] if p in pf.index else "casual"
+
+    gal_ids = [r for r in rf[rf.role.isin(["train", "val"])].run_id
+               if m.loc[r, "player_pseudo_id"] in known]
+    probe_ids = [r for r in rf[rf.role == "probe"].run_id
+                 if m.loc[r, "player_pseudo_id"] in known]
+    query_ids = list(rf[rf.role == "query"].run_id)
+    val_unk_ids = [r for r in query_ids if _role_of(r) == "val_unknown"]
+    test_unk_ids = [r for r in query_ids if _role_of(r) == "test_unknown"]
+
+    scaler = RobustScaler()
+    scaler.median_ = ckpt["scaler_med"]
+    scaler.iqr_ = ckpt["scaler_iqr"]
+    device = torch.device(args.device)
+    model = m1_small().to(device)
+    model.load_state_dict(ckpt["model"])
+
+    g_kept, g_emb = _embed_with_transform(model, tensors_dir, gal_ids, scaler, device)
+    g_pids = m.loc[g_kept, "player_pseudo_id"].to_numpy()
+    q_cache = _load_query_cache(tensors_dir, probe_ids + val_unk_ids + test_unk_ids)
+    print(f"  cached {len(q_cache)} query runs in RAM for fast 23-channel sweep", flush=True)
+
+    def _eval(fn=None):
+        p_kept, p_emb = _embed_with_transform(model, tensors_dir, probe_ids, scaler, device, fn, cache=q_cache)
+        _, vu_emb = _embed_with_transform(model, tensors_dir, val_unk_ids, scaler, device, fn, cache=q_cache)
+        _, tu_emb = _embed_with_transform(model, tensors_dir, test_unk_ids, scaler, device, fn, cache=q_cache)
+        return evaluate_o1_embeddings(
+            g_emb, g_pids, p_emb, m.loc[p_kept, "player_pseudo_id"].to_numpy(),
+            vu_emb, tu_emb, n_boot=args.n_boot, seed=42,
+        )
+
+    print(f"\n=== [10_ablate | channels] 23 individual mechanics | fold={args.fold} | ckpt={ckpt_path.parent.name} ===",
+          flush=True)
+    base = _eval(None)
+    print(f"  baseline: r1={base['rank1']*100:5.1f}% | EER={base['eer_strangers']*100:5.2f}% | DIR@1%={base['dir1']*100:5.1f}%",
+          flush=True)
+    rng = np.random.default_rng(42)
+    rows = []
+    for idx, ch in enumerate(ALL_CHANNELS, 1):
+        r_dz = _eval(lambda c, k, ch_=ch: apply_single_channel_mask(c, k, ch_, keep_only=False, mode="zero"))
+        r_ds = _eval(lambda c, k, ch_=ch: apply_single_channel_mask(c, k, ch_, keep_only=False, mode="shuffle", rng=rng))
+        r_only = _eval(lambda c, k, ch_=ch: apply_single_channel_mask(c, k, ch_, keep_only=True, mode="zero"))
+        row = {
+            "channel": ch,
+            "group": channel_group(ch),
+            "only_rank1": r_only["rank1"],
+            "only_eer": r_only["eer_strangers"],
+            "only_dir1": r_only["dir1"],
+            "drop_zero_dDIR": r_dz["dir1"] - base["dir1"],
+            "drop_zero_dEER": r_dz["eer_strangers"] - base["eer_strangers"],
+            "drop_shuf_dDIR": r_ds["dir1"] - base["dir1"],
+            "drop_shuf_dEER": r_ds["eer_strangers"] - base["eer_strangers"],
+        }
+        print(f"  [{idx:2d}/{len(ALL_CHANNELS)}] {ch:16s} ({row['group']:12s}) | "
+              f"only_r1={row['only_rank1']*100:5.1f}% | "
+              f"dEER_zero={row['drop_zero_dEER']*100:+6.2f}% | dEER_shuf={row['drop_shuf_dEER']*100:+6.2f}%",
+              flush=True)
+        rows.append(row)
+
+    rows.sort(key=lambda r: r["drop_zero_dEER"], reverse=True)
+    out_dir = Path(args.out) if args.out else ROOT / "runs" / f"{date.today()}-s6-channels-f{args.fold}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    lines = [
+        "# S6 Per-Channel Ablation Report (23 Individual Mechanics)",
+        "",
+        f"- date: {date.today()}  fold: {args.fold}  manifest: `{m_hash[:12]}`  ckpt: `{ckpt_path.parent.name}`",
+        f"- full baseline: rank-1={base['rank1']:.4f}, EER={base['eer_strangers']:.4f}, DIR@1%={base['dir1']:.4f}",
+        "",
+        "| channel | group | only rank-1 | only EER | only DIR@1% | drop-zero dDIR | drop-zero dEER | drop-shuf dDIR | drop-shuf dEER |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        lines.append(
+            f"| `{r['channel']}` | {r['group']} | {r['only_rank1']:.4f} | {r['only_eer']:.4f} | {r['only_dir1']:.4f} "
+            f"| {r['drop_zero_dDIR']:+.4f} | {r['drop_zero_dEER']:+.4f} "
+            f"| {r['drop_shuf_dDIR']:+.4f} | {r['drop_shuf_dEER']:+.4f} |"
+        )
+    report = "\n".join(lines) + "\n"
+    (out_dir / "report.md").write_text(report, encoding="utf-8")
+    (out_dir / "results.json").write_text(json.dumps({"base": base, "channels": rows}, indent=2), encoding="utf-8")
+    print(report)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["perturb", "icc"], required=True)
-    ap.add_argument("--ckpt", default=None, help="Required for --mode perturb")
+    ap.add_argument("--mode", choices=["perturb", "channels", "icc"], required=True)
+    ap.add_argument("--ckpt", default=None, help="Required for --mode perturb / channels")
     ap.add_argument("--fold", type=int, default=0)
     ap.add_argument("--config", default="configs/ablation/s6_budget.yaml")
     ap.add_argument("--manifest", default="data/manifest.parquet")
@@ -237,10 +346,12 @@ def main() -> int:
     ap.add_argument("--n-boot", type=int, default=500)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
+    if args.mode in ("perturb", "channels") and not args.ckpt:
+        ap.error(f"--ckpt is required for --mode {args.mode}")
     if args.mode == "perturb":
-        if not args.ckpt:
-            ap.error("--ckpt is required for --mode perturb")
         return run_perturb(args)
+    if args.mode == "channels":
+        return run_channels(args)
     return run_icc(args)
 
 

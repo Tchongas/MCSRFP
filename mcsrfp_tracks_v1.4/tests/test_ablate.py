@@ -2,10 +2,12 @@
 import numpy as np
 
 from mcsrfp.eval.ablate import (
+    ALL_CHANNELS,
     SIGNAL_GROUPS,
     ablation_verdict,
     apply_channel_mask,
     apply_control_transform,
+    apply_single_channel_mask,
     feature_icc_anova,
 )
 from mcsrfp.features.tensorize import CAT_CHANNELS, CAT_UNKNOWN, CONT_CHANNELS
@@ -86,3 +88,22 @@ def test_feature_icc_anova_ranks_signal_above_noise():
     assert df.iloc[0]["feature"] == "signal"
     assert df.iloc[0]["icc"] > 0.9
     assert df.iloc[0]["anova_f"] > df.iloc[1]["anova_f"]
+
+
+def test_single_channel_mask_drop_and_only():
+    assert len(ALL_CHANNELS) == len(CONT_CHANNELS) + len(CAT_CHANNELS)
+    cont = np.ones((20, len(CONT_CHANNELS)), dtype=np.float32)
+    cat = np.zeros((20, len(CAT_CHANNELS)), dtype=np.int64)
+
+    # Drop-one continuous (piechart_flag = index 16)
+    c1, k1 = apply_single_channel_mask(cont, cat, "piechart_flag", keep_only=False, mode="zero")
+    assert np.all(c1[:, 16] == 0.0)
+    assert np.all(c1[:, :16] == 1.0)
+    assert np.all(k1 == 0)
+
+    # Only-one categorical (held_slot = index 1)
+    c2, k2 = apply_single_channel_mask(cont, cat, "held_slot", keep_only=True, mode="zero")
+    assert np.all(c2 == 0.0)
+    assert np.all(k2[:, 1] == 0)
+    assert np.all(k2[:, 0] == CAT_UNKNOWN["pose"])
+    assert np.all(k2[:, 2] == CAT_UNKNOWN["perspective"])

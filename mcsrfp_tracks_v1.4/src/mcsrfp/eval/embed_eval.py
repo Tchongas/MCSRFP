@@ -1,8 +1,13 @@
 """Open-set embedding evaluation and Gate M verdict logic (SPEC 7.3, 9.5, S5c)."""
 from __future__ import annotations
 
-import numpy as np
+from pathlib import Path
 
+import numpy as np
+import torch
+import torch.nn.functional as Fn
+
+from mcsrfp.data.dataset import RobustScaler, WindowDataset
 from mcsrfp.eval.openset import (
     bootstrap_players,
     cosine_scores,
@@ -191,3 +196,92 @@ def check_gate_m(
     ))
 
     return all(ok for _, ok, _ in checks), checks
+
+
+def fast_embed_runs(
+    model,
+    tensors_dir: Path,
+    rids: list[str],
+    scaler: RobustScaler,
+    device: torch.device,
+    *,
+    batch: int = 512,
+    transform_fn=None,
+    cache: dict | None = None,
+    keep_windows_for: set[str] | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Cross-run batched inference with automatic fp16 AMP on CUDA sm_70+ (T4/L4/A100).
+
+    Accumulates up to `batch` windows across multiple runs before each GPU forward pass,
+    dramatically improving GPU utilization while staying under ~1.2 GB VRAM.
+    """
+    model.eval()
+    use_amp = (device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 7)
+    run_embs: dict[str, np.ndarray] = {}
+    win_embs: dict[str, np.ndarray] = {}
+
+    buf_x: list[np.ndarray] = []
+    buf_c: list[np.ndarray] = []
+    buf_meta: list[tuple[str, int]] = []  # (rid, n_windows_in_buf)
+    pending: dict[str, list[np.ndarray]] = {}
+
+    def _flush():
+        if not buf_x:
+            return
+        X = torch.from_numpy(np.stack(buf_x)).float().to(device, non_blocking=True)
+        C = torch.from_numpy(np.stack(buf_c)).long().to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+            out = model(X, C).float().cpu().numpy()
+        off = 0
+        for rid, cnt in buf_meta:
+            pending.setdefault(rid, []).append(out[off:off + cnt])
+            off += cnt
+        buf_x.clear()
+        buf_c.clear()
+        buf_meta.clear()
+
+    def _finalize(rid: str):
+        parts = pending.pop(rid, None)
+        if not parts:
+            return
+        all_w = np.concatenate(parts, axis=0)
+        mean_v = all_w.mean(axis=0)
+        norm = float(np.linalg.norm(mean_v))
+        run_embs[rid] = (mean_v / max(norm, 1e-12)).astype(np.float32)
+        if keep_windows_for and rid in keep_windows_for:
+            win_embs[rid] = all_w.astype(np.float32)
+
+    with torch.no_grad():
+        for rid in rids:
+            if cache is not None and rid in cache:
+                cont, cat, mask = cache[rid]
+            else:
+                p = tensors_dir / f"{rid}.npz"
+                if not p.exists():
+                    continue
+                d = np.load(p)
+                cont, cat, mask = d["cont"], d["cat"], d["mask"]
+
+            n_added = 0
+            for s in range(0, len(cont) - 1200 + 1, 600):
+                if mask[s:s + 1200].mean() > 0.30:
+                    continue
+                c_win = scaler.transform(cont[s:s + 1200])
+                k_win = WindowDataset.remap_cat(cat[s:s + 1200])
+                if transform_fn is not None:
+                    c_win, k_win = transform_fn(c_win, k_win)
+                buf_x.append(c_win)
+                buf_c.append(k_win)
+                n_added += 1
+                if len(buf_x) >= batch:
+                    buf_meta.append((rid, n_added))
+                    n_added = 0
+                    _flush()
+            if n_added > 0:
+                buf_meta.append((rid, n_added))
+            if rid in pending and not any(m[0] == rid for m in buf_meta):
+                _finalize(rid)
+        _flush()
+        for rid in list(pending):
+            _finalize(rid)
+    return run_embs, win_embs

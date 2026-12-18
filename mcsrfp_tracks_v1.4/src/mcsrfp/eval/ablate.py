@@ -22,6 +22,68 @@ SIGNAL_GROUPS: dict[str, dict[str, list[int]]] = {
     "context": {"cont": [], "cat": [3, 4]},
 }
 
+ALL_CHANNELS: list[str] = list(CONT_CHANNELS) + list(CAT_CHANNELS)
+
+
+def channel_group(channel_name: str) -> str:
+    """Return the parent signal group name for an individual channel."""
+    if channel_name in CONT_CHANNELS:
+        idx = CONT_CHANNELS.index(channel_name)
+        for g, spec in SIGNAL_GROUPS.items():
+            if idx in spec["cont"]:
+                return g
+    elif channel_name in CAT_CHANNELS:
+        idx = CAT_CHANNELS.index(channel_name)
+        for g, spec in SIGNAL_GROUPS.items():
+            if idx in spec["cat"]:
+                return g
+    raise ValueError(f"Unknown channel: {channel_name!r}")
+
+
+def apply_single_channel_mask(
+    cont: np.ndarray,
+    cat: np.ndarray,
+    channel_name: str,
+    *,
+    keep_only: bool = False,
+    mode: str = "zero",
+    rng: np.random.Generator | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Perturb a single individual channel (drop-one) or isolate it (keep_only=True)."""
+    if channel_name not in ALL_CHANNELS:
+        raise ValueError(f"Unknown channel: {channel_name!r}")
+    is_cont = channel_name in CONT_CHANNELS
+    idx = CONT_CHANNELS.index(channel_name) if is_cont else CAT_CHANNELS.index(channel_name)
+
+    c_out = np.array(cont, copy=True)
+    k_out = np.array(cat, copy=True)
+
+    if keep_only:
+        c_out[:] = 0.0
+        for j, name in enumerate(CAT_CHANNELS):
+            k_out[:, j] = CAT_UNKNOWN[name]
+        if is_cont:
+            c_out[:, idx] = cont[:, idx]
+        else:
+            k_out[:, idx] = cat[:, idx]
+        return c_out, k_out
+
+    if mode == "zero":
+        if is_cont:
+            c_out[:, idx] = 0.0
+        else:
+            k_out[:, idx] = CAT_UNKNOWN[CAT_CHANNELS[idx]]
+    elif mode == "shuffle":
+        rng = rng or np.random.default_rng(42)
+        perm = rng.permutation(len(c_out))
+        if is_cont:
+            c_out[:, idx] = c_out[perm, idx]
+        else:
+            k_out[:, idx] = k_out[perm, idx]
+    else:
+        raise ValueError(f"Unknown mask mode: {mode!r}")
+    return c_out, k_out
+
 
 def group_n_channels(group: str) -> int:
     spec = SIGNAL_GROUPS[group]

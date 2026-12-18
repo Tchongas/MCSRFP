@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from mcsrfp.data.dataset import RobustScaler, WindowDataset  # noqa: E402
 from mcsrfp.data.manifest import manifest_hash  # noqa: E402
-from mcsrfp.eval.embed_eval import evaluate_o1_embeddings  # noqa: E402
+from mcsrfp.eval.embed_eval import evaluate_o1_embeddings, fast_embed_runs  # noqa: E402
 from mcsrfp.eval.openset import gallery_centroids  # noqa: E402
 from mcsrfp.eval.s7_suite import (  # noqa: E402
     evaluate_account_sharing,
@@ -39,36 +39,12 @@ def _embed_runs_and_windows(
     device: torch.device,
     *,
     keep_windows_for: set[str] | None = None,
-    batch: int = 256,
+    batch: int = 512,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    model.eval()
-    run_embs: dict[str, np.ndarray] = {}
-    win_embs: dict[str, np.ndarray] = {}
-    with torch.no_grad():
-        for rid in rids:
-            p = tensors_dir / f"{rid}.npz"
-            if not p.exists():
-                continue
-            d = np.load(p)
-            cont, cat, mask = d["cont"], d["cat"], d["mask"]
-            vecs = []
-            for s in range(0, len(cont) - 1200 + 1, 600):
-                if mask[s:s + 1200].mean() > 0.30:
-                    continue
-                vecs.append((scaler.transform(cont[s:s + 1200]),
-                             WindowDataset.remap_cat(cat[s:s + 1200])))
-            if not vecs:
-                continue
-            es = []
-            for i in range(0, len(vecs), batch):
-                X = torch.from_numpy(np.stack([v[0] for v in vecs[i:i + batch]])).float().to(device)
-                C = torch.from_numpy(np.stack([v[1] for v in vecs[i:i + batch]])).long().to(device)
-                es.append(model(X, C))
-            all_w = torch.cat(es)
-            run_embs[rid] = Fn.normalize(all_w.mean(0), dim=0).cpu().numpy()
-            if keep_windows_for and rid in keep_windows_for:
-                win_embs[rid] = all_w.cpu().numpy()
-    return run_embs, win_embs
+    return fast_embed_runs(
+        model, tensors_dir, rids, scaler, device,
+        batch=batch, keep_windows_for=keep_windows_for,
+    )
 
 
 def main() -> int:
@@ -125,7 +101,10 @@ def main() -> int:
     model = m1_small().to(device)
     model.load_state_dict(ckpt["model"])
 
-    print(f"Embedding {len(all_ids)} runs on {device} (streaming from disk)...", flush=True)
+    proto_name = proto_meta.get("protocol", proto_dir.name)
+    print(f"\n=== [11_s7_eval] protocol={proto_name} | fold={args.fold} | ckpt={ckpt_path.parent.name} ===",
+          flush=True)
+    print(f"  [1/5] Embedding {len(all_ids)} runs on {device}...", flush=True)
     run_embs, probe_win_embs = _embed_runs_and_windows(
         model, tensors_dir, all_ids, scaler, device, keep_windows_for=set(probe_ids)
     )
@@ -145,18 +124,20 @@ def main() -> int:
     base_cents = gallery_centroids(g_emb, g_pids)
 
     # 1. O1 summary (also gives calibrated thr1 at 1% FAR)
+    print("  [2/5] Evaluating O1 open-set metrics...", flush=True)
     o1 = evaluate_o1_embeddings(g_emb, g_pids, p_emb, p_pids, vu_emb, tu_emb, cas_emb)
     thr1 = o1["thr1"]
 
     # 2. O2 sequential enrollment
+    print("  [3/5] Evaluating O2 sequential enrollment (n=1,3,5,10)...", flush=True)
     o2_plan = proto_meta["o2"][str(args.fold)]
     o2 = evaluate_o2_sequential(base_cents, p_emb, p_pids, o2_plan, run_embs, thr1)
 
-    # 3. Minutes-vs-evidence curve
+    # 3. Minutes-vs-evidence curve & account-sharing simulation
+    print("  [4/5] Evaluating minutes curve & account-sharing simulation...", flush=True)
     probe_pid_map = {r: str(m.loc[r, "player_pseudo_id"]) for r in p_kept}
     minutes = evaluate_minutes_curve(probe_win_embs, probe_pid_map, base_cents, thr1)
 
-    # 4. Account-sharing simulation (on probe runs of known players)
     by_p: dict[str, list[np.ndarray]] = {}
     for r in p_kept:
         by_p.setdefault(str(m.loc[r, "player_pseudo_id"]), []).append(run_embs[r])
@@ -164,12 +145,12 @@ def main() -> int:
     sharing = evaluate_account_sharing(by_p_arr)
 
     # 5. Suspicious-pairs audit (pseudonyms only) + worst-player failure analysis
+    print("  [5/5] Running suspicious-pairs & worst-players audits...", flush=True)
     all_str_e = np.vstack([x for x in (tu_emb, cas_emb) if len(x) > 0])
     all_str_p = np.concatenate([x for x in (tu_pids, cas_pids) if len(x) > 0])
     suspicious = find_suspicious_pairs(all_str_e, all_str_p, base_cents, top_k=25)
     worst = worst_players_analysis(p_emb, p_pids, base_cents, bottom_k=15)
 
-    proto_name = proto_meta.get("protocol", proto_dir.name)
     out_dir = Path(args.out) if args.out else ROOT / "runs" / f"{date.today()}-s7-{proto_name}-f{args.fold}"
     out_dir.mkdir(parents=True, exist_ok=True)
 

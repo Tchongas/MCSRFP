@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from mcsrfp.data.dataset import RobustScaler, WindowDataset  # noqa: E402
 from mcsrfp.data.manifest import manifest_hash  # noqa: E402
-from mcsrfp.eval.embed_eval import check_gate_m, evaluate_o1_embeddings  # noqa: E402
+from mcsrfp.eval.embed_eval import check_gate_m, evaluate_o1_embeddings, fast_embed_runs  # noqa: E402
 from mcsrfp.models import m1_small  # noqa: E402
 
 
@@ -39,34 +39,12 @@ def _git_commit() -> str:
 
 
 def _embed_rids(model, tensors_dir: Path, rids: list[str], scaler: RobustScaler,
-                device: torch.device, batch: int = 256) -> tuple[list[str], np.ndarray]:
-    model.eval()
-    kept, embs = [], []
-    with torch.no_grad():
-        for rid in rids:
-            p = tensors_dir / f"{rid}.npz"
-            if not p.exists():
-                continue
-            d = np.load(p)
-            cont, cat, mask = d["cont"], d["cat"], d["mask"]
-            vecs = []
-            for s in range(0, len(cont) - 1200 + 1, 600):
-                if mask[s:s + 1200].mean() > 0.30:
-                    continue
-                vecs.append((scaler.transform(cont[s:s + 1200]),
-                             WindowDataset.remap_cat(cat[s:s + 1200])))
-            if not vecs:
-                continue
-            es = []
-            for i in range(0, len(vecs), batch):
-                X = torch.from_numpy(np.stack([v[0] for v in vecs[i:i + batch]])).float().to(device)
-                C = torch.from_numpy(np.stack([v[1] for v in vecs[i:i + batch]])).long().to(device)
-                es.append(model(X, C))
-            kept.append(rid)
-            embs.append(Fn.normalize(torch.cat(es).mean(0), dim=0).cpu().numpy())
-    if not embs:
+                device: torch.device, batch: int = 512) -> tuple[list[str], np.ndarray]:
+    embs, _ = fast_embed_runs(model, tensors_dir, rids, scaler, device, batch=batch)
+    kept = [r for r in rids if r in embs]
+    if not kept:
         return [], np.empty((0, 64), dtype=np.float32)
-    return kept, np.stack(embs)
+    return kept, np.stack([embs[r] for r in kept])
 
 
 def eval_checkpoint(
@@ -171,13 +149,18 @@ def main() -> int:
                 m0_eer = float(f["eer"])
                 break
 
+    print(f"\n=== [09_gate_m] Gate M Evaluation | fold={args.fold} | {len(args.ckpts)} checkpoints | manifest={m_hash[:12]} ===",
+          flush=True)
     seed_results = []
     seed_results_no_r1 = []
-    for cp in args.ckpts:
+    for idx, cp in enumerate(args.ckpts, 1):
         p = Path(cp) if Path(cp).is_absolute() else ROOT / cp
-        print(f"Evaluating {p} (all runs)...", flush=True)
-        seed_results.append(eval_checkpoint(p, args.fold, manifest, players, runs, tensors_dir, device))
-        print(f"Evaluating {p} (excluding R1 > 100 ticks)...", flush=True)
+        print(f"  [{idx}/{len(args.ckpts)}] {p.parent.name}: evaluating all runs...", flush=True)
+        r_all = eval_checkpoint(p, args.fold, manifest, players, runs, tensors_dir, device)
+        seed_results.append(r_all)
+        print(f"       -> rank-1={r_all['rank1']*100:.2f}%  EER={r_all['eer_strangers']*100:.2f}%  DIR@1%={r_all['dir1']*100:.2f}%",
+              flush=True)
+        print(f"  [{idx}/{len(args.ckpts)}] {p.parent.name}: evaluating excl. R1 > 100 ticks...", flush=True)
         seed_results_no_r1.append(
             eval_checkpoint(p, args.fold, manifest, players, runs, tensors_dir, device, exclude_r1_gt=100)
         )

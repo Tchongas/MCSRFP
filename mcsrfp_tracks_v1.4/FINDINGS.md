@@ -235,8 +235,10 @@ Newest entries at the bottom. Numbers are produced by running code; provenance n
 - `src/mcsrfp/eval/ablate.py`: exact 7-group partition of all 18 continuous + 5
   categorical channels, `apply_channel_mask` (`zero`/`shuffle`), `apply_control_transform`,
   `ablation_verdict` (SPEC 9.2 rule), and `feature_icc_anova`.
-- `scripts/10_ablate.py`: `--mode perturb` (query-time zero/shuffle + controls) and
-  `--mode icc` (top/bottom 20 ICC + ANOVA F-value on `features_v0.parquet`).
+- `scripts/10_ablate.py`: `--mode perturb` (query-time zero/shuffle + controls),
+  `--mode channels` (per-channel drop-one & only-one across all 23 individual mechanics:
+  `held_slot`, `piechart_flag`, `inv_flag`, `container_open`, `perspective`, `pose`, etc.),
+  and `--mode icc` (top/bottom 20 ICC + ANOVA F-value on `features_v0.parquet`).
 - `scripts/08_train.py`: added `--keep-groups`, `--drop-groups`, `--no-aug`, and `--tag`
   so retrained group-only / leave-one-group-out arms run directly on Colab.
 - `tests/test_ablate.py`: 6 unit tests passing (109 tests total).
