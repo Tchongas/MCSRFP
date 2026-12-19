@@ -12,8 +12,8 @@ See `SPEC.md` for the authoritative specification and `mcsrfp_tracks_v1.4/FINDIN
 - [x] S5c Gate M evaluation tooling (`configs/gate_m.yaml`, `src/mcsrfp/eval/embed_eval.py`, `scripts/09_gate_m.py`, `tests/test_embed_eval.py`); 103 tests green.
 - [x] S5c Gate M 3-seed evaluation run (`cb2e7b077b91`, 33,493 runs, 244 known players): **PASS** on all 5 checks (rank-1 99.61–99.63%, stranger EER 3.46–4.73%, DIR@1%FAR 50.9–81.4%, spread 1.27 pts).
 - [x] S6 ablation & controls tooling (`configs/ablation/s6_budget.yaml`, `src/mcsrfp/eval/ablate.py`, `scripts/10_ablate.py` incl. 23-channel `--mode channels`, `tests/test_ablate.py`, `--keep-groups`/`--drop-groups`/`--no-aug`/`--tag` in `08_train.py`); 113 tests green.
-- [x] S6 group perturbation & controls run (`cb2e7b077b91`, seed 42): `no_setup` 99.56% r1 / 4.59% EER, `shuffle_time` 2.98% r1, `sens_scale_test` 99.59% r1 / 5.21% EER.
-- [ ] S6 23-channel (`--mode channels`) & retrained arms on 60-epoch batch.
+- [x] S6 group perturbation, controls, 23-channel individual mechanics & full-dataset ICC (`cb2e7b077b91`, `s44-60ep`): `no_setup` 99.96% r1 / 0.62% EER, `sens_scale_test` 99.96% r1 / 0.67% EER, `shuffle_time` 0.44% r1; top individual channels: `d_yaw`, `d_pitch`, `look_updated`, `held_slot`, `swing`, `attackreset`, `inv_flag`, `container_open` (`piechart_flag` negligible).
 - [x] S7 evaluation suite tooling (`src/mcsrfp/eval/s7_suite.py`, `scripts/11_s7_eval.py`, `tests/test_s7_suite.py`): O2 sequential enrollment, temporal/grouped eval, minutes-vs-evidence curve, account-sharing sim, suspicious-pairs audit, worst-player failure analysis; 112 tests green.
-- [ ] S7 Colab execution (grouped + temporal protocols).
+- [x] S7 grouped evaluation (`cb2e7b077b91`, `s44-60ep`): O2 growing space (244→306, 0% first-app FAR, 99.93% returning r1 at n=5, 0.0000 degradation), 10-window r1 99.96% / DIR 95.58%, account-sharing AUROC 1.0000.
+- [ ] S7 temporal evaluation (train dedicated temporal checkpoint with `08_train.py --protocol data/protocol/temporal`).
 - [ ] S8 final retrain on frozen full dataset.

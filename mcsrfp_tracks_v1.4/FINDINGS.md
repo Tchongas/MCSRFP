@@ -285,11 +285,37 @@ Newest entries at the bottom. Numbers are produced by running code; provenance n
   - DIR@1%FAR: **50.9%–81.4%** (at `val_unknown`-calibrated threshold, where `test_unknown` FAR was `0.00%–0.02%`).
   - R1 check (excluding R1 > 100 ticks): virtually identical (`EER 0.0340–0.0470`), confirming tick regressions do not distort results.
   - Seed stability: EER spread **1.27 pts** (threshold `<= 10 pts`).
+- **60-epoch / batch-256 / 150-step Gate M (`2026-12-18`, 3 seeds: 42, 43, 44; commit `dffbc2e`):** **PASS** with massive gains across every metric:
+  - Rank-1: **99.91%–99.95%** (95% CI `99.7%–100.0%`); Rank-5: **99.95%–100.00%**.
+  - Open-set EER (`test_unknown` strangers): **0.64%–0.92%** (~5× lower than 30 epochs); pooled EER: **0.05%–0.09%**.
+  - DIR@1%FAR: **98.22%–98.91%** (`test_unknown` FAR `0.02%–0.34%`, `casual` FAR `0.46%–0.57%`).
+  - DIR@0.1%FAR: **94.58%–96.73%**.
+  - Seed stability (60ep): EER spread **0.28 pts**; R1-filtered results virtually identical (`EER 0.0061–0.0091`).
 - **S6 Perturbation & Controls (`10_ablate.py --mode perturb`, seed 42):**
   - `no_setup` (drop `render_distance`): Rank-1 **99.56%**, EER **4.59%** (+0.04 pts vs full) — confirms TCN is **not** a setup shortcut (`setup_only` = 0.35% rank-1).
   - `shuffle_time`: Rank-1 drops to **2.98%**, EER **96.08%** — confirms genuine temporal modeling.
   - `sens_scale_test` (0.5×–2.0× query camera scaling): Rank-1 **99.59%**, EER **5.21%** (+0.66 pts) — confirms robustness to mouse sensitivity changes.
   - Core behavioral pillars (largest drop when zeroed/shuffled): `actions` (`dDIR -0.66`, `dEER +0.74`), `state` (`dDIR -0.65`, `dEER +0.83`), `camera` (`dDIR -0.53/-0.63`, `dEER +0.51/+0.79`), `inventory_ui` (`dDIR -0.53`, `dEER +0.47`). Moderate: `movement` (`dDIR -0.24`, `dEER +0.05`). Minimal: `context` (`dEER +0.008/0.000`) and `setup` (`dEER +0.0004`).
+- **60-epoch S6 Perturbation, Controls, 23-Channel & Full-Dataset ICC (`2026-12-18/19`, `s44-60ep`):**
+  - Controls: `full` 99.95% r1 / 0.64% EER / 98.91% DIR@1%; `no_setup` **99.96% r1 / 0.62% EER / 98.87% DIR@1%**; `sens_scale_test` **99.96% r1 / 0.67% EER / 98.94% DIR@1%**; `shuffle_time` 0.44% r1 / 99.12% EER; `setup_only` 0.14% r1.
+  - **23-channel individual mechanic breakdown** (separates lumped groups):
+    - **Camera:** `d_yaw` (`dEER_shuf +92.85%`, `dDIR -98.1%`), `d_pitch` (`+92.55%`), and `look_updated` (`+70.28%` zero / `+62.42%` shuf) dominate; `pitch` (`+0.02%`) and `cam_mask` (`-0.14%`) are negligible.
+    - **State:** `held_slot` (hotbar habits) is the #1 non-camera signal (`+31.01%` zero / `+17.33%` shuf, `dDIR -75.4%`); `perspective` (`+9.78%` zero / `0.00%` shuf); `pose` (`+3.71%` zero / `+0.05%` shuf).
+    - **Actions:** `swing` (`+13.67%` / `+10.64%`) and `attackreset` (`+10.43%` / `+5.71%`) carry almost all of `actions`; `blockprog` (`+0.46%` / `+2.17%`); `use` (`0.00%`).
+    - **Inventory/UI:** `inv_flag` (`+7.70%` zero, `dDIR -31.8%`) and `container_open` (`+5.28%` shuf, `dDIR -39.1%`) carry the signal; `piechart_flag` (F3 pie) is negligible (`+0.13%` / `+0.05%`), matching its sparse usage.
+    - **Movement / Setup / Context:** every individual channel (`hspeed`, `vspeed`, `accel`, `pos_updated`, `speed_mask`, `render_distance`, `world`, `phase_id`) is near `0.00%`.
+  - **Full-dataset ICC/ANOVA (`14,782` fold-0 train runs, 223 features):** top behavioral ICCs are `f_look_write_frac` (`0.676`), `f_d2yaw_p90` (`0.668`), `f_dyaw_std` (`0.643`), `f_attackreset_per_min` (`0.598`), `f_dpitch_p50` (`0.574`), `f_slot_switch_per_min` (`0.496`) (with `f_rd_first` at `0.932`, unused by TCN).
+
+## S7 Evaluation Results (grouped, fold 0, `s44-60ep`, `cb2e7b077b91`)
+
+- **O2 — Growing the embedding space (244 → 306 players, zero retraining):**
+  - First-appearance FAR: **0.0000** across all `enroll_n` (0% false alarms on 62 new players).
+  - Returning rank-1: **98.03%** (`n=1`), **99.88%** (`n=3`), **99.93%** (`n=5`), **99.90%** (`n=10`); false-new rate drops `33.7% → 10.2% → 6.8% → 5.1%`.
+  - Original known-player degradation: **0.0000** (`rank-1 = 0.9995`, `DIR@1% = 0.9891` unchanged).
+- **Evidence curve (windows per query):** 1 window `73.3%` r1 → 2 windows `87.6%` → 5 windows `99.54%` (`54.4%` DIR) → 10 windows **`99.96%` r1 (`95.58%` DIR)**.
+- **Account-sharing simulation (SPEC 7.6):** **AUROC 1.0000**, recall@5%FAR **1.0000**, recall@1%FAR **1.0000** (`n_clean=50`, `n_mixed=50`).
+- **Suspicious pairs:** 4 stranger↔known pairs above `0.84` cosine (top: `892cfecab7`↔`ec762b24d5` at `0.8676`, `5da93539c8`↔`73553aabfc` at `0.8651`).
+- **Temporal protocol note:** `11_s7_eval.py` correctly rejected evaluating the `grouped`-trained checkpoint on `temporal` (`244 != 245` known players, and `grouped` train runs overlap `temporal` probes). Added `--protocol` to `08_train.py` so a dedicated leak-free `temporal` model can be trained (`--protocol data/protocol/temporal --tag temporal-60ep`).
 - **Further optimizations & tooling added:**
   - Cached `WindowDataset.__len__` (fixed 284M dict lookups/epoch bottleneck).
   - Shared `fast_embed_runs()` (`batch=512`, cross-run batching + `fp16` AMP) across `08_train`, `09_gate_m`, `10_ablate`, `11_s7_eval`; query-run RAM caching in `10_ablate.py`; `--batch 256` + `--tag 60ep` in `colab_runner.ipynb`; 23-channel individual mechanic ablation (`--mode channels`); cleaner console logs across all 4 scripts.

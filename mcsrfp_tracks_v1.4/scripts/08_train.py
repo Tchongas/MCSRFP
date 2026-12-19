@@ -61,6 +61,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fold", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--protocol", default="data/protocol/grouped",
+                    help="protocol directory (data/protocol/grouped or data/protocol/temporal)")
     ap.add_argument("--epochs", type=int, default=EPOCHS)
     ap.add_argument("--batch", type=int, default=BATCH, help="training batch size (default 128)")
     ap.add_argument("--eval-every", type=int, default=1,
@@ -92,8 +94,8 @@ def main() -> int:
     tensors = ROOT / "data" / "tensors" / manifest_hash(ROOT / "data" / "manifest.parquet")[:12]
     manifest = pd.read_parquet(ROOT / "data" / "manifest.parquet")
     m = manifest.set_index("run_id")
-    players = pd.read_parquet(ROOT / "data/protocol/grouped/players.parquet")
-    runs = pd.read_parquet(ROOT / "data/protocol/grouped/runs.parquet")
+    players = pd.read_parquet(ROOT / args.protocol / "players.parquet")
+    runs = pd.read_parquet(ROOT / args.protocol / "runs.parquet")
     known = set(players[(players.fold == k) & (players.role == "known")].player_pseudo_id)
     val_unk = set(players[(players.fold == k) & (players.role == "val_unknown")].player_pseudo_id)
     rf = runs[runs.fold == k]
