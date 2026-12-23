@@ -191,3 +191,19 @@ def test_report_prints_histograms_without_uuids(project, capsys):
     text = json.dumps(report)
     assert UUID_A not in text and "histograms" in report
     assert "players_with_runs" in report
+
+
+def test_select_stratified_runs_keeps_old_mid_recent():
+    import pandas as pd
+    from mcsrfp.data.manifest import select_stratified_runs
+
+    rows = [{"run_id": f"a{i:03d}", "player_pseudo_id": "pA", "date_ms": 1000 + i} for i in range(100)]
+    rows += [{"run_id": f"b{i:03d}", "player_pseudo_id": "pB", "date_ms": 2000 + i} for i in range(5)]
+    df = pd.DataFrame(rows)
+    out = select_stratified_runs(df, max_per_player=10)
+    a = out[out.player_pseudo_id == "pA"].sort_values("date_ms")
+    b = out[out.player_pseudo_id == "pB"]
+    assert len(a) == 10
+    assert a.iloc[0]["date_ms"] == 1000      # oldest kept
+    assert a.iloc[-1]["date_ms"] == 1099     # newest kept
+    assert len(b) == 5                        # smaller player untouched

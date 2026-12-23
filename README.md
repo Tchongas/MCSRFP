@@ -73,7 +73,18 @@ mcsrfp similar                                       # Top similar player pairs 
 mcsrfp similar <name-or-pseudo>                      # Players most similar to target
 mcsrfp compare <playerA> <playerB>                   # Head-to-head cosine & rank
 mcsrfp embed <run_id> --ckpt runs\<dir>\best.pt      # Score a run against gallery
+
+# 24/7 Production single-pass pipeline (SQLite WAL + 3 prototypes: old/middle/recent, cap 60/player)
+mcsrfp prod-ingest ..\TCC\replays --ckpt runs\<dir>\best.pt --db data\prod.sqlite3
+mcsrfp check ..\TCC\replays\12345.rrf --ckpt runs\<dir>\best.pt --db data\prod.sqlite3
+mcsrfp prod-reembed ..\TCC\replays --ckpt runs\<new_dir>\best.pt --db data\prod_v2.sqlite3
 ```
+
+### Production SQLite + Google Drive Sync (if running on Colab)
+Never open a SQLite WAL database directly on mounted Google Drive. Instead:
+1. **Start of session:** Copy `MyDrive/mcsrfp/prod.sqlite3` → `/content/prod.sqlite3` (<0.2s, ~10–25 MB).
+2. **During work:** Run `mcsrfp prod-ingest` / `mcsrfp check` against `/content/prod.sqlite3` with `--backup /content/drive/MyDrive/mcsrfp/prod.sqlite3`.
+3. **End of each batch (automatic):** `EmbeddingStore.backup_to()` safely merges WAL and writes an uncorrupted single-file snapshot back to Drive. *(On local PC/VPS, just use `data\prod.sqlite3` directly.)*
 
 ---
 

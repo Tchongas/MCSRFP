@@ -198,6 +198,9 @@ def _help() -> int:
     t.add_row("compare <a> <b> [--ckpt]", "cosine similarity between two players")
     t.add_row("map [--ckpt]", "2-D player map -> high-res PNG")
     t.add_row("update", "refresh selection/tracks/manifest/protocol/tensors")
+    t.add_row("prod-ingest <dir> --ckpt <best.pt>", "single-pass .rrf -> SQLite WAL vector store")
+    t.add_row("check <file.rrf> --ckpt <best.pt>", "instant suspect .rrf check with verdict")
+    t.add_row("prod-reembed <dir> --ckpt <best.pt>", "rebuild fresh SQLite DB for a new checkpoint")
     CON.print(t)
     CON.print("flags: --root PATH   --json   --no-color   --hidename   (-h per command)")
     return 0
@@ -416,6 +419,68 @@ def cmd_update(root: Path, args) -> int:
     return 0
 
 
+def _read_salt(root: Path) -> str | None:
+    p = root / "data" / "private" / "salt.txt"
+    return p.read_text(encoding="utf-8").strip() if p.exists() else None
+
+
+def cmd_prod_ingest(root: Path, args) -> int:
+    from .prod import EmbeddingStore, LiveEmbedder
+
+    ckpt = args.ckpt if args.ckpt.is_absolute() else root / args.ckpt
+    db_path = args.db or (root / "data" / "prod.sqlite3")
+    embedder = LiveEmbedder(ckpt)
+    store = EmbeddingStore(db_path, max_runs_per_player=args.max_runs, model_id=embedder.model_id)
+    try:
+        res = embedder.ingest_folder(
+            args.folder, store, salt=_read_salt(root),
+            batch_size=args.batch_size, backup_to=args.backup,
+        )
+        data = {**res, "store": store.stats(), "db": str(db_path)}
+    finally:
+        store.close()
+    _out(args, data, lambda: CON.print(
+        f"[bold green]ingested[/bold green] files_ok={data['files_ok']} skipped={data['files_skipped']} "
+        f"runs={data['runs_embedded']} | store={data['store']['n_players']} players, "
+        f"{data['store']['n_runs']} runs ({data['store']['size_mb']} MB) -> {db_path}"
+    ))
+    return 0
+
+
+def cmd_prod_reembed(root: Path, args) -> int:
+    if args.db.exists():
+        args.db.unlink()
+    return cmd_prod_ingest(root, args)
+
+
+def cmd_check(root: Path, args) -> int:
+    from .prod import EmbeddingStore, LiveEmbedder
+
+    ckpt = args.ckpt if args.ckpt.is_absolute() else root / args.ckpt
+    db_path = args.db or (root / "data" / "prod.sqlite3")
+    if not db_path.exists():
+        raise SystemExit(f"Missing SQLite store {db_path}. Run `mcsrfp prod-ingest` first.")
+    embedder = LiveEmbedder(ckpt)
+    store = EmbeddingStore(db_path)
+    try:
+        results = embedder.check_rrf(args.rrf_file, store, top_k=args.topk)
+    finally:
+        store.close()
+    lab = _labels(root, getattr(args, "hidename", False))
+    L = lambda p: lab.get(p, p)  # noqa: E731
+
+    def render():
+        for r in results:
+            CON.print(f"\n[bold cyan]Suspect:[/bold cyan] {r['nickname'] or r['run_id']} ({r['n_windows']} windows)")
+            t = _table("top matches", ["rank", "player", "cosine", "bin", "verdict"])
+            for idx, m in enumerate(r["matches"], 1):
+                t.add_row(str(idx), L(m["player_id"]), f"{m['cosine']:+.4f}", m["matched_bin"], m["verdict"])
+            CON.print(t)
+
+    _out(args, results, render)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="mcsrfp")
     ap.add_argument("--root", type=Path, default=ROOT)
@@ -461,6 +526,36 @@ def main() -> int:
     u.add_argument("--json", action="store_true")
     u.add_argument("--no-color", action="store_true")
     u.add_argument("--workers", type=int, default=4)
+
+    pi = sub.add_parser("prod-ingest")
+    pi.add_argument("folder", type=Path)
+    pi.add_argument("--ckpt", type=Path, required=True)
+    pi.add_argument("--db", type=Path, default=None)
+    pi.add_argument("--max-runs", type=int, default=60)
+    pi.add_argument("--batch-size", type=int, default=25)
+    pi.add_argument("--backup", type=Path, default=None)
+    pi.add_argument("--json", action="store_true")
+    pi.add_argument("--no-color", action="store_true")
+
+    ck = sub.add_parser("check")
+    ck.add_argument("rrf_file", type=Path)
+    ck.add_argument("--ckpt", type=Path, required=True)
+    ck.add_argument("--db", type=Path, default=None)
+    ck.add_argument("--topk", type=int, default=5)
+    ck.add_argument("--hidename", action="store_true")
+    ck.add_argument("--json", action="store_true")
+    ck.add_argument("--no-color", action="store_true")
+
+    re_ = sub.add_parser("prod-reembed")
+    re_.add_argument("folder", type=Path)
+    re_.add_argument("--ckpt", type=Path, required=True)
+    re_.add_argument("--db", type=Path, required=True)
+    re_.add_argument("--max-runs", type=int, default=60)
+    re_.add_argument("--batch-size", type=int, default=25)
+    re_.add_argument("--backup", type=Path, default=None)
+    re_.add_argument("--json", action="store_true")
+    re_.add_argument("--no-color", action="store_true")
+
     args = ap.parse_args()
     global CON
     CON = Console(no_color=args.no_color)
@@ -469,7 +564,8 @@ def main() -> int:
     root = args.root.resolve()
     return {"stats": cmd_stats, "models": cmd_models, "embed": cmd_embed,
             "similar": cmd_similar, "compare": cmd_compare, "map": cmd_map,
-            "update": cmd_update}[args.cmd](root, args)
+            "update": cmd_update, "prod-ingest": cmd_prod_ingest,
+            "check": cmd_check, "prod-reembed": cmd_prod_reembed}[args.cmd](root, args)
 
 
 if __name__ == "__main__":

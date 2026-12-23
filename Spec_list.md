@@ -15,5 +15,5 @@ See `SPEC.md` for the authoritative specification and `mcsrfp_tracks_v1.4/FINDIN
 - [x] S6 group perturbation, controls, 23-channel individual mechanics & full-dataset ICC (`cb2e7b077b91`, `s44-60ep`): `no_setup` 99.96% r1 / 0.62% EER, `sens_scale_test` 99.96% r1 / 0.67% EER, `shuffle_time` 0.44% r1; top individual channels: `d_yaw`, `d_pitch`, `look_updated`, `held_slot`, `swing`, `attackreset`, `inv_flag`, `container_open` (`piechart_flag` negligible).
 - [x] S7 evaluation suite tooling (`src/mcsrfp/eval/s7_suite.py`, `scripts/11_s7_eval.py`, `tests/test_s7_suite.py`): O2 sequential enrollment, temporal/grouped eval, minutes-vs-evidence curve, account-sharing sim, suspicious-pairs audit, worst-player failure analysis; 112 tests green.
 - [x] S7 grouped evaluation (`cb2e7b077b91`, `s44-60ep`): O2 growing space (244→306, 0% first-app FAR, 99.93% returning r1 at n=5, 0.0000 degradation), 10-window r1 99.96% / DIR 95.58%, account-sharing AUROC 1.0000.
-- [ ] S7 temporal evaluation (train dedicated temporal checkpoint with `08_train.py --protocol data/protocol/temporal`).
-- [ ] S8 final retrain on frozen full dataset.
+- [x] S7 temporal evaluation (`cb2e7b077b91`, `s42-temporal-60ep`, 245 known, 7,248 future probes): O1 rank-1 98.74%, EER 1.78%, DIR@1%FAR 95.92%, DIR@0.1%FAR 88.60%; O2 0% first-app FAR, 99.95% returning r1 at n=10, 0.0000 DIR degradation; account-sharing AUROC 1.0000.
+- [x] S8 final freeze: `cb2e7b077b91` (33,493 runs / 625 players / 340 eligible) accepted as final thesis dataset; no additional retrain required.

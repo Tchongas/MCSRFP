@@ -64,3 +64,34 @@ def test_bootstrap_players_interval():
                                     n_boot=200, seed=1)
     assert point == pytest.approx(9.5)
     assert lo < point < hi
+
+
+def test_temporal_prototypes_handle_drifting_player():
+    from mcsrfp.eval.openset import (
+        cosine_scores,
+        gallery_centroids,
+        gallery_temporal_prototypes,
+        prototype_scores,
+    )
+
+    # Player A drifts from dim 0 (old) -> dim 1 (middle) -> dim 2 (recent)
+    old_e = np.tile([1.0, 0.0, 0.0, 0.0], (4, 1))
+    mid_e = np.tile([0.0, 1.0, 0.0, 0.0], (4, 1))
+    new_e = np.tile([0.0, 0.0, 1.0, 0.0], (4, 1))
+    b_e = np.tile([0.0, 0.0, 0.0, 1.0], (4, 1))
+    emb = np.vstack([old_e, mid_e, new_e, b_e])
+    pids = np.array(["A"] * 12 + ["B"] * 4)
+    dates = np.array(list(range(12)) + list(range(4)))
+
+    protos = gallery_temporal_prototypes(emb, pids, dates, n_bins=3)
+    assert protos["A"].shape == (3, 4)
+
+    # Queries: one old A run and one recent A run
+    q = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+    S_proto, p_arr = prototype_scores(q, protos)
+    assert np.allclose(S_proto[:, p_arr == "A"], 1.0)
+
+    # Single blurred centroid scores much lower (~0.577) than 3 prototypes (1.0)
+    c_single = gallery_centroids(emb, pids)
+    S_single = cosine_scores(q, np.stack([c_single["A"], c_single["B"]]))
+    assert S_single[0, 0] < 0.7 and S_proto[0, 0] > 0.99

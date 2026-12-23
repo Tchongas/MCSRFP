@@ -19,13 +19,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from mcsrfp.data.manifest import manifest_hash  # noqa: E402
+from mcsrfp.data.manifest import manifest_hash, select_stratified_runs  # noqa: E402
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=None, help="Output .tar path (default: data_<hash>.tar)")
     ap.add_argument("--no-features", action="store_true", help="Skip data/features_v0.parquet")
+    ap.add_argument("--max-runs-per-player", type=int, default=0,
+                    help="only pack up to N time-stratified tensors per player (0 = all)")
     args = ap.parse_args()
 
     m_path = ROOT / "data" / "manifest.parquet"
@@ -53,6 +55,14 @@ def main() -> int:
     if not args.no_features and feats.exists():
         items.append(feats)
 
+    allowed_rids: set[str] | None = None
+    if args.max_runs_per_player > 0:
+        import pandas as pd
+        m_df = pd.read_parquet(m_path)
+        kept_df = select_stratified_runs(m_df, args.max_runs_per_player)
+        allowed_rids = set(kept_df["run_id"])
+        print(f"Capping packed tensors to {args.max_runs_per_player}/player: {len(m_df)} -> {len(allowed_rids)} runs")
+
     print(f"Packing manifest={m_hash} -> {out_path} ...")
     n_files = 0
     with tarfile.open(out_path, "w") as tf:
@@ -64,6 +74,8 @@ def main() -> int:
             else:
                 for sub in sorted(item.rglob("*")):
                     if sub.is_file():
+                        if allowed_rids is not None and item == tensors_dir and sub.stem not in allowed_rids:
+                            continue
                         arc = sub.relative_to(ROOT).as_posix()
                         tf.add(sub, arcname=arc)
                         n_files += 1

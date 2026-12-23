@@ -13,7 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from mcsrfp.data.manifest import manifest_hash  # noqa: E402
+from mcsrfp.data.manifest import manifest_hash, select_stratified_runs  # noqa: E402
 from mcsrfp.features.tensorize import tensorize_run, write_tensor  # noqa: E402
 from mcsrfp.tracks import load_track  # noqa: E402
 
@@ -25,6 +25,8 @@ def main() -> int:
     ap.add_argument("--manifest", type=Path, default=ROOT / "data" / "manifest.parquet")
     ap.add_argument("--features-cfg", type=Path, default=ROOT / "configs" / "features.yaml")
     ap.add_argument("--out", type=Path, default=ROOT / "data" / "tensors")
+    ap.add_argument("--max-runs-per-player", type=int, default=0,
+                    help="cap tensorized runs per player (time-stratified old/mid/recent; 0 = unlimited)")
     args = ap.parse_args()
 
     cfg = yaml.safe_load(args.features_cfg.read_text())
@@ -35,6 +37,10 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     usable = manifest[manifest.quality_flag.isin(USABLE)]
+    if args.max_runs_per_player > 0:
+        before = len(usable)
+        usable = select_stratified_runs(usable, args.max_runs_per_player)
+        print(f"capped runs/player={args.max_runs_per_player}: {before} -> {len(usable)} runs", flush=True)
     n_done, failed, t0 = 0, [], time.time()
     for r in usable.itertuples():
         out = out_dir / f"{r.run_id}.npz"

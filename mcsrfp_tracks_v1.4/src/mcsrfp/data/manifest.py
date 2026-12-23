@@ -247,3 +247,28 @@ def npz_name(meta: dict[str, Any]) -> str:
 def manifest_hash(path: str | Path) -> str:
     import hashlib
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def select_stratified_runs(df: pd.DataFrame, max_per_player: int) -> pd.DataFrame:
+    """Cap runs per player by keeping 3 contiguous chronological blocks:
+    oldest Z + middle Y + newest X (shifting automatically as new runs arrive).
+    Players with <= max_per_player runs are kept untouched.
+    """
+    if max_per_player <= 0 or df.empty:
+        return df
+    n_old = max_per_player // 3
+    n_mid = max_per_player // 3
+    n_new = max_per_player - n_old - n_mid  # newest gets any remainder
+    keep_idx = []
+    for _, sub in df.groupby("player_pseudo_id", sort=False):
+        n = len(sub)
+        if n <= max_per_player:
+            keep_idx.append(sub.index)
+        else:
+            s = sub.sort_values(["date_ms", "run_id"])
+            old_part = s.index[:n_old]
+            new_part = s.index[n - n_new:]
+            mid_start = (n - n_mid) // 2
+            mid_part = s.index[mid_start:mid_start + n_mid]
+            keep_idx.append(np.concatenate([old_part, mid_part, new_part]))
+    return df.loc[np.concatenate(keep_idx)].copy()

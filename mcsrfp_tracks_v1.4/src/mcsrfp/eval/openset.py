@@ -34,6 +34,49 @@ def gallery_centroids(embeddings: np.ndarray, player_ids: np.ndarray) -> dict[st
     return out
 
 
+def gallery_temporal_prototypes(
+    embeddings: np.ndarray,
+    player_ids: np.ndarray,
+    dates: np.ndarray,
+    n_bins: int = 3,
+) -> dict[str, np.ndarray]:
+    """player -> (k, D) L2-normalized chronological prototypes (old / middle / recent).
+
+    Splits each player's runs sorted by `dates` into up to `n_bins` contiguous bins.
+    Players with fewer than `n_bins` runs fall back to a single centroid (1, D).
+    """
+    emb = l2_normalize(np.asarray(embeddings))
+    player_ids = np.asarray(player_ids)
+    dates = np.asarray(dates)
+    out: dict[str, np.ndarray] = {}
+    for pid in np.unique(player_ids):
+        idx = np.flatnonzero(player_ids == pid)
+        order = idx[np.argsort(dates[idx], kind="stable")]
+        if len(order) < n_bins or n_bins <= 1:
+            out[str(pid)] = l2_normalize(emb[order].mean(axis=0))[None, :]
+        else:
+            chunks = np.array_split(order, n_bins)
+            protos = [l2_normalize(emb[c].mean(axis=0)) for c in chunks if len(c) > 0]
+            out[str(pid)] = np.stack(protos, axis=0)
+    return out
+
+
+def prototype_scores(
+    query: np.ndarray,
+    prototypes: dict[str, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """(n_queries, n_players) max-over-prototypes cosine similarity, plus sorted player IDs."""
+    q = l2_normalize(np.asarray(query))
+    pids = np.array(sorted(prototypes))
+    if len(q) == 0:
+        return np.empty((0, len(pids)), dtype=np.float64), pids
+    S = np.empty((len(q), len(pids)), dtype=np.float64)
+    for j, pid in enumerate(pids):
+        P = l2_normalize(prototypes[pid])  # (k, D)
+        S[:, j] = (q @ P.T).max(axis=1)
+    return S, pids
+
+
 def cosine_scores(query: np.ndarray, centroids: np.ndarray) -> np.ndarray:
     """(n_queries, n_players) cosine similarity; inputs are normalized inside."""
     return l2_normalize(query) @ l2_normalize(centroids).T

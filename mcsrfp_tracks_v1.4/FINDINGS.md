@@ -316,6 +316,37 @@ Newest entries at the bottom. Numbers are produced by running code; provenance n
 - **Account-sharing simulation (SPEC 7.6):** **AUROC 1.0000**, recall@5%FAR **1.0000**, recall@1%FAR **1.0000** (`n_clean=50`, `n_mixed=50`).
 - **Suspicious pairs:** 4 stranger↔known pairs above `0.84` cosine (top: `892cfecab7`↔`ec762b24d5` at `0.8676`, `5da93539c8`↔`73553aabfc` at `0.8651`).
 - **Temporal protocol note:** `11_s7_eval.py` correctly rejected evaluating the `grouped`-trained checkpoint on `temporal` (`244 != 245` known players, and `grouped` train runs overlap `temporal` probes). Added `--protocol` to `08_train.py` so a dedicated leak-free `temporal` model can be trained (`--protocol data/protocol/temporal --tag temporal-60ep`).
+- **S7 Temporal Results (`2026-12-19`, `s42-temporal-60ep`, 245 known players, 7,248 future probe runs):**
+  - **O1 Temporal (oldest 75% train → newest 25% probe):** Rank-1 **98.74%** (only `-1.21 pts` vs grouped), stranger EER **1.78%**, DIR@1%FAR **95.92%**, DIR@0.1%FAR **88.60%** — behavioral fingerprint holds strongly over time despite skill/setup drift.
+  - **O2 Temporal (245 → 307 players, zero retraining):** First-appearance FAR **0.0000**; returning rank-1 **98.56%** (`n=1`), **99.88%** (`n=3`), **99.93%** (`n=5`), **99.95%** (`n=10`); original known-player DIR degradation **0.0000**.
+  - **Evidence curve:** 1 win `65.8%` r1 → 5 win `98.04%` → 10 win **98.86%** r1 (`84.41%` DIR).
+  - **Account-sharing simulation:** AUROC **1.0000**, recall@5%FAR **1.0000**, recall@1%FAR **1.0000**.
+  - **Cross-model suspicious-pair agreement:** the exact same top-2 stranger↔known pairs (`892cfecab7`↔`ec762b24d5` at `0.8769`, `5da93539c8`↔`73553aabfc` at `0.8605`) ranked #1 and #2 in both independent models (strong real alt-account candidates).
+
+---
+
+## Optimization Log (Post-SPEC)
+
+### 2026-12-22 — Baseline Complete, Entering Optimization Phase
+- **Status:** SPEC v2.0 (S0–S8) complete and frozen on `cb2e7b077b91` (33,493 runs / 625 players / 340 eligible).
+- **Working baseline (`M1-small`, 60ep):**
+  - Grouped O1: Rank-1 **99.91–99.95%**, stranger EER **0.64–0.92%**, DIR@1%FAR **98.2–98.9%**, DIR@0.1%FAR **94.6–96.7%**.
+  - Temporal O1: Rank-1 **98.74%**, stranger EER **1.78%**, DIR@1%FAR **95.92%**, DIR@0.1%FAR **88.60%**.
+  - O2 growing space (zero retraining): **0.00% first-app FAR**, **99.93% returning rank-1** (`n=5`), **0.0000** known-player degradation.
+- **Goal going forward:** Future entries below are organized by date and track targeted experiments to optimize the model, features, thresholds, and runtime systems.
+- **Time-stratified per-player cap (`select_stratified_runs`):** Added `select_stratified_runs(df, max_per_player)` in `manifest.py` (keeps oldest, middle, and newest runs evenly spaced across each player's timeline; leaves smaller players untouched) and wired `--max-runs-per-player` into `06_build_tensors.py` and `pack_colab_data.py` so tensor builds and Colab archives scale cleanly as player count grows.
+- **3-prototype temporal gallery (`gallery_temporal_prototypes` + `prototype_scores`):** Added chronological multi-prototype gallery support in `openset.py` (splits each player's runs into `old` / `middle` / `recent` centroids and scores queries by max cosine across prototypes, so both recent and older suspect replays match without blurring); verified in `test_openset.py` (6/6 passed).
+
+### 2026-12-23 — Production SQLite WAL Vector Store (`EmbeddingStore`)
+- Built `src/mcsrfp/prod/store.py` (`EmbeddingStore`) + `tests/test_prod_store.py` (passing):
+  - SQLite WAL mode (`synchronous=NORMAL`), single-transaction batch appends, `seen_runs` table for true O(1) idempotency even after per-player pruning.
+  - Enforces shifting 3-block cap (`20 old + 20 middle + 20 recent`, default `max_runs_per_player=60`) and recomputes prototypes **only** for touched players.
+  - Hot in-memory prototype matrix for `<1 ms` queries returning top-K players, `matched_bin` (`old`/`middle`/`recent`), and calibrated verdict (`HIGH_CONFIDENCE_MATCH`, `LIKELY_MATCH`, `UNKNOWN`).
+  - Dead-letter `skipped` table for corrupt/short `.rrf`s and `backup_to()` for automated online backups / Drive sync.
+- Built `src/mcsrfp/prod/pipeline.py` (`LiveEmbedder`) and wired 3 production CLI commands into `src/mcsrfp/cli.py` + documented in `README.md`:
+  - `mcsrfp prod-ingest <dir> --ckpt <best.pt> [--db data/prod.sqlite3] [--backup PATH]` — single-pass in-memory `.rrf` → tensor → GPU embedding → SQLite WAL (zero `.npz` files written).
+  - `mcsrfp check <file.rrf> --ckpt <best.pt> [--db data/prod.sqlite3]` — instant suspect check returning top-K players, matched temporal bin (`old`/`middle`/`recent`), and calibrated verdict.
+  - `mcsrfp prod-reembed <dir> --ckpt <new_best.pt> --db <new.sqlite3>` — one-command full re-embed if you ever swap to a new checkpoint.
 - **Further optimizations & tooling added:**
   - Cached `WindowDataset.__len__` (fixed 284M dict lookups/epoch bottleneck).
   - Shared `fast_embed_runs()` (`batch=512`, cross-run batching + `fp16` AMP) across `08_train`, `09_gate_m`, `10_ablate`, `11_s7_eval`; query-run RAM caching in `10_ablate.py`; `--batch 256` + `--tag 60ep` in `colab_runner.ipynb`; 23-channel individual mechanic ablation (`--mode channels`); cleaner console logs across all 4 scripts.
