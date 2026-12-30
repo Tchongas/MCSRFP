@@ -26,7 +26,8 @@ sys.path.insert(0, str(ROOT / "src"))
 from mcsrfp.data.dataset import RobustScaler, WindowDataset  # noqa: E402
 from mcsrfp.data.manifest import manifest_hash  # noqa: E402
 from mcsrfp.eval.embed_eval import check_gate_m, evaluate_o1_embeddings, fast_embed_runs  # noqa: E402
-from mcsrfp.models import m1_small  # noqa: E402
+from mcsrfp.features.tensorize import LEAN_CAT_IDX, LEAN_CONT_IDX  # noqa: E402
+from mcsrfp.models.tcn import model_from_ckpt  # noqa: E402
 
 
 def _git_commit() -> str:
@@ -39,8 +40,9 @@ def _git_commit() -> str:
 
 
 def _embed_rids(model, tensors_dir: Path, rids: list[str], scaler: RobustScaler,
-                device: torch.device, batch: int = 512) -> tuple[list[str], np.ndarray]:
-    embs, _ = fast_embed_runs(model, tensors_dir, rids, scaler, device, batch=batch)
+                device: torch.device, batch: int = 512, lean: bool = False) -> tuple[list[str], np.ndarray]:
+    tf = (lambda c, k: (c[:, LEAN_CONT_IDX], k[:, LEAN_CAT_IDX])) if lean else None
+    embs, _ = fast_embed_runs(model, tensors_dir, rids, scaler, device, batch=batch, transform_fn=tf)
     kept = [r for r in rids if r in embs]
     if not kept:
         return [], np.empty((0, 64), dtype=np.float32)
@@ -94,14 +96,15 @@ def eval_checkpoint(
     scaler.median_ = ckpt["scaler_med"]
     scaler.iqr_ = ckpt["scaler_iqr"]
 
-    model = m1_small().to(device)
+    model, lean = model_from_ckpt(ckpt)
+    model = model.to(device)
     model.load_state_dict(ckpt["model"])
 
-    g_kept, g_emb = _embed_rids(model, tensors_dir, gal_ids, scaler, device)
-    p_kept, p_emb = _embed_rids(model, tensors_dir, probe_ids, scaler, device)
-    _, vu_emb = _embed_rids(model, tensors_dir, val_unk_ids, scaler, device)
-    _, tu_emb = _embed_rids(model, tensors_dir, test_unk_ids, scaler, device)
-    _, cas_emb = _embed_rids(model, tensors_dir, casual_ids, scaler, device)
+    g_kept, g_emb = _embed_rids(model, tensors_dir, gal_ids, scaler, device, lean=lean)
+    p_kept, p_emb = _embed_rids(model, tensors_dir, probe_ids, scaler, device, lean=lean)
+    _, vu_emb = _embed_rids(model, tensors_dir, val_unk_ids, scaler, device, lean=lean)
+    _, tu_emb = _embed_rids(model, tensors_dir, test_unk_ids, scaler, device, lean=lean)
+    _, cas_emb = _embed_rids(model, tensors_dir, casual_ids, scaler, device, lean=lean)
 
     res = evaluate_o1_embeddings(
         g_emb,

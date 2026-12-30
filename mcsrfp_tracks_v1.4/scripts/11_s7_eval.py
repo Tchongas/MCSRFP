@@ -21,6 +21,8 @@ from mcsrfp.data.dataset import RobustScaler, WindowDataset  # noqa: E402
 from mcsrfp.data.manifest import manifest_hash  # noqa: E402
 from mcsrfp.eval.embed_eval import evaluate_o1_embeddings, fast_embed_runs  # noqa: E402
 from mcsrfp.eval.openset import gallery_centroids  # noqa: E402
+from mcsrfp.features.tensorize import LEAN_CAT_IDX, LEAN_CONT_IDX  # noqa: E402
+from mcsrfp.models.tcn import model_from_ckpt  # noqa: E402
 from mcsrfp.eval.s7_suite import (  # noqa: E402
     evaluate_account_sharing,
     evaluate_minutes_curve,
@@ -98,15 +100,18 @@ def main() -> int:
     scaler.median_ = ckpt["scaler_med"]
     scaler.iqr_ = ckpt["scaler_iqr"]
     device = torch.device(args.device)
-    model = m1_small().to(device)
+    model, lean = model_from_ckpt(ckpt)
+    model = model.to(device)
     model.load_state_dict(ckpt["model"])
 
     proto_name = proto_meta.get("protocol", proto_dir.name)
-    print(f"\n=== [11_s7_eval] protocol={proto_name} | fold={args.fold} | ckpt={ckpt_path.parent.name} ===",
+    print(f"\n=== [11_s7_eval] protocol={proto_name} | fold={args.fold} | lean={lean} | ckpt={ckpt_path.parent.name} ===",
           flush=True)
     print(f"  [1/5] Embedding {len(all_ids)} runs on {device}...", flush=True)
-    run_embs, probe_win_embs = _embed_runs_and_windows(
-        model, tensors_dir, all_ids, scaler, device, keep_windows_for=set(probe_ids)
+    tf = (lambda c, k: (c[:, LEAN_CONT_IDX], k[:, LEAN_CAT_IDX])) if lean else None
+    run_embs, probe_win_embs = fast_embed_runs(
+        model, tensors_dir, all_ids, scaler, device,
+        batch=512, transform_fn=tf, keep_windows_for=set(probe_ids),
     )
 
     def _pack(ids):

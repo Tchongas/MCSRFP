@@ -15,8 +15,12 @@ import torch
 
 from mcsrfp.data.anonymize import normalize_uuid, pseudo_id
 from mcsrfp.data.dataset import RobustScaler, WindowDataset
-from mcsrfp.features.tensorize import tensorize_run
-from mcsrfp.models import m1_small
+from mcsrfp.features.tensorize import (
+    LEAN_CAT_IDX,
+    LEAN_CONT_IDX,
+    tensorize_run,
+)
+from mcsrfp.models.tcn import model_from_ckpt
 from mcsrfp.prod.store import EmbeddingStore
 from mcsrfp.tracks import EmptyTrackError, build_track, phase_ids, player_events
 
@@ -63,7 +67,8 @@ class LiveEmbedder:
         self.scaler = RobustScaler()
         self.scaler.median_ = ckpt["scaler_med"]
         self.scaler.iqr_ = ckpt["scaler_iqr"]
-        self.model = m1_small().to(self.device)
+        self.model, self.lean = model_from_ckpt(ckpt)
+        self.model = self.model.to(self.device)
         self.model.load_state_dict(ckpt["model"])
         self.model.eval()
         self.model_id = self.ckpt_path.parent.name
@@ -74,8 +79,13 @@ class LiveEmbedder:
         for s in range(0, len(cont) - 1200 + 1, 600):
             if mask[s:s + 1200].mean() > 0.30:
                 continue
-            vecs_x.append(self.scaler.transform(cont[s:s + 1200]))
-            vecs_c.append(WindowDataset.remap_cat(cat[s:s + 1200]))
+            c_win = self.scaler.transform(cont[s:s + 1200])
+            k_win = WindowDataset.remap_cat(cat[s:s + 1200])
+            if self.lean:
+                c_win = c_win[:, LEAN_CONT_IDX]
+                k_win = k_win[:, LEAN_CAT_IDX]
+            vecs_x.append(c_win)
+            vecs_c.append(k_win)
         if not vecs_x:
             return None, 0
 
@@ -100,10 +110,12 @@ class LiveEmbedder:
         path = Path(rrf_path)
         with zipfile.ZipFile(path) as zf:
             meta = json.loads(zf.read("meta.json"))
-            try:
-                timelines = json.loads(zf.read("timelines.json"))
-            except KeyError:
-                timelines = []
+            timelines = []
+            if not self.lean:
+                try:
+                    timelines = json.loads(zf.read("timelines.json"))
+                except KeyError:
+                    timelines = []
 
         nick_by_uuid = {
             normalize_uuid(p["uuid"]): p.get("nickname", "")
@@ -128,9 +140,10 @@ class LiveEmbedder:
             except EmptyTrackError:
                 continue
             arrays = dict(tr.arrays)
-            pevs = player_events(timelines, uid)
-            if pevs:
-                arrays["phase_id"] = phase_ids(arrays["tick"], pevs)
+            if not self.lean:
+                pevs = player_events(timelines, uid)
+                if pevs:
+                    arrays["phase_id"] = phase_ids(arrays["tick"], pevs)
             cont, cat, mask = tensorize_run(arrays, tr.events)
             emb, n_win = self.embed_windows(cont, cat, mask)
             if emb is None:

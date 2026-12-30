@@ -88,8 +88,16 @@ Never open a SQLite WAL database directly on mounted Google Drive. Instead:
 
 ---
 
-## 4. Training, Gates & Evaluation Scripts (`mcsrfp_tracks_v1.4/scripts/`)
-Use `..\TCC\.venv\Scripts\python.exe` on Windows (or `python` on Google Colab):
+## 4. Model Tiers & Training Scripts (`mcsrfp_tracks_v1.4/scripts/`)
+Use `..\TCC\.venv\Scripts\python.exe` on Windows (or `python` on Google Colab).
+
+### Model Tiers (`--tier` in `08_train.py`, auto-detected in eval & production)
+| Tier | Input | Width | Embedding | Params | Purpose |
+|---|---|---:|---:|---:|---|
+| **`bedrock`** | 23-ch (full) | 64 | 64-d | ~230k | Frozen legacy baseline (`s44-60ep` fallback) |
+| **`iron`** | 16-ch (lean) | 48 | 64-d | ~125k | Fast / lightweight edge model |
+| **`diamond`** *(default)* | 16-ch (lean) | 64 | 64-d | ~224k | Balanced lean production model |
+| **`netherite`** | 16-ch (lean) | 128 | 128-d | ~0.90M | Flagship high-capacity model |
 
 | Script | Stage | Purpose |
 |---|---|---|
@@ -117,14 +125,38 @@ python scripts/11_s7_eval.py --ckpt runs/<s42>/best.pt --fold 0 --protocol data/
 
 ---
 
-## 5. Google Colab Workflow
-1. On PC, pack only the pseudonymized data needed for training (never includes `data/private/` or `.rrf` files):
+## 5. Google Colab & Production Setup Guide
+
+### Google Drive Folder Layout (`My Drive / mcsrfp /`)
+```text
+My Drive / mcsrfp /
+├── data_<hash>.tar           # Only needed for Section 1-2 (training/eval)
+├── prod.sqlite3              # 24/7 SQLite WAL vector store (auto-synced by Section 3)
+└── runs /                    # Symlinked from Colab; stores all best.pt & reports
+    ├── 2026-12-18-m1small-f0-s44-60ep/   # Bedrock (frozen 23-ch fallback)
+    ├── <date>-iron-f0-s42-45ep/          # Lean 16-ch Iron
+    ├── <date>-diamond-f0-s42-60ep/       # Lean 16-ch Diamond
+    └── <date>-netherite-f0-s42-60ep/     # Lean 16-ch Netherite
+```
+
+### A. Training a New Tier (`iron` / `diamond` / `netherite`) on Colab
+1. **Pack training bundle on PC** (optional `--max-runs-per-player 60` keeps the `.tar` small and capped at `20 old + 20 middle + 20 recent` per player; never includes `data/private/` or `.rrf` files):
    ```powershell
    cd mcsrfp_tracks_v1.4
-   ..\TCC\.venv\Scripts\python.exe scripts\pack_colab_data.py
+   ..\TCC\.venv\Scripts\python.exe scripts\pack_colab_data.py --max-runs-per-player 60
    ```
-2. Upload the generated `data_<hash>.tar` to Google Drive (`MyDrive/mcsrfp/`).
-3. Open [`mcsrfp_tracks_v1.4/colab_runner.ipynb`](mcsrfp_tracks_v1.4/colab_runner.ipynb) in Google Colab (GPU runtime), set `REPO_URL` and `DATA_TAR`, and run the cells. Outputs (`runs/`) are symlinked to Google Drive so checkpoints and reports persist.
+2. Upload `data_<hash>.tar` to `My Drive / mcsrfp /`.
+3. Open [`mcsrfp_tracks_v1.4/colab_runner.ipynb`](mcsrfp_tracks_v1.4/colab_runner.ipynb) in Colab (**Runtime → T4 GPU**).
+4. Run **Section 0** (Setup), pick your `TIER` (`iron` / `diamond` / `netherite`) and `SEEDS = (42, 43)` in **Section 1**, and benchmark against `bedrock` in **Section 2**.
+
+### B. 24/7 Production Mode (Single-Pass `.rrf` → SQLite WAL)
+- **No `.npz` tracks or tensors are written** — `.rrf` files are decoded, tensorized, and embedded in RAM, saving only the 256-byte embedding per run (capped at `20 old + 20 middle + 20 recent` per player).
+- **On Colab:** Run **Section 0**, then jump straight to **Section 3** (`3A` copies `prod.sqlite3` from Drive → local SSD, runs `mcsrfp prod-ingest` with `--backup` back to Drive; `3B` checks a suspect `.rrf` and lists the Top-15 most similar player pairs).
+- **On local PC / VPS:** Skip the Drive copy and point `--db data\prod.sqlite3` directly at your local SSD:
+  ```powershell
+  mcsrfp prod-ingest ..\TCC\replays --ckpt runs\<tier>\best.pt --db data\prod.sqlite3
+  mcsrfp check suspect.rrf --ckpt runs\<tier>\best.pt --db data\prod.sqlite3
+  ```
 
 ---
 

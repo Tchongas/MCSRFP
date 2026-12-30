@@ -35,6 +35,19 @@ CAT_CHANNELS = ["pose", "held_slot", "perspective", "world", "phase_id"]
 CAT_UNKNOWN = {"pose": 8, "held_slot": 9, "perspective": 3, "world": 3, "phase_id": 8}
 MASK_CH_IDX = [CONT_CHANNELS.index(c) for c in ("cam_mask", "speed_mask")]
 
+# Lean 16-channel subset (drops 7 zero-impact/shortcut channels: pitch, cam_mask,
+# use, piechart_flag, render_distance, world, phase_id). Keeps movement pending retrain test.
+LEAN_CONT_CHANNELS = [
+    "d_yaw", "d_pitch", "look_updated",
+    "hspeed", "vspeed", "accel", "pos_updated", "speed_mask",
+    "swing", "blockprog", "attackreset",
+    "inv_flag", "container_open",
+]
+LEAN_CAT_CHANNELS = ["pose", "held_slot", "perspective"]
+LEAN_CONT_IDX = [CONT_CHANNELS.index(c) for c in LEAN_CONT_CHANNELS]
+LEAN_CAT_IDX = [CAT_CHANNELS.index(c) for c in LEAN_CAT_CHANNELS]
+LEAN_CAT_VOCAB = [9, 10, 4]
+
 
 def _event_flags(n: int, tick0: int, events: dict, name: str) -> np.ndarray:
     out = np.zeros(n, dtype=np.float32)

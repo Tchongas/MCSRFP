@@ -37,19 +37,34 @@ from mcsrfp.data.manifest import manifest_hash  # noqa: E402
 from mcsrfp.eval.ablate import SIGNAL_GROUPS, apply_channel_mask  # noqa: E402
 from mcsrfp.eval.embed_eval import fast_embed_runs  # noqa: E402
 from mcsrfp.eval.openset import cosine_scores, eer, gallery_centroids  # noqa: E402
-from mcsrfp.features.tensorize import CAMERA_VELOCITY_IDX, CAT_CHANNELS, CAT_UNKNOWN, load_tensor  # noqa: E402
+from mcsrfp.features.tensorize import (  # noqa: E402
+    CAMERA_VELOCITY_IDX,
+    CAT_CHANNELS,
+    CAT_UNKNOWN,
+    LEAN_CAT_IDX,
+    LEAN_CAT_VOCAB,
+    LEAN_CONT_IDX,
+    load_tensor,
+)
 from mcsrfp.models import AAMHead, m1_small  # noqa: E402
+from mcsrfp.models.tcn import MODEL_TIERS, build_model  # noqa: E402
 
 BATCH, EPOCHS, PATIENCE = 128, 60, 8
 
 
 def embed_runs(model, tensors_dir, rids, scaler, batch=512, device="cpu",
-               keep_groups=None, drop_groups=None, cache=None):
-    tf = None
-    if keep_groups or drop_groups:
-        tf = lambda c, k: apply_channel_mask(
-            c, k, keep_groups=keep_groups, drop_groups=drop_groups, mode="zero"
-        )
+               keep_groups=None, drop_groups=None, cache=None, lean=False):
+    def _tf(c, k):
+        if keep_groups or drop_groups:
+            c, k = apply_channel_mask(
+                c, k, keep_groups=keep_groups, drop_groups=drop_groups, mode="zero"
+            )
+        if lean:
+            c = c[:, LEAN_CONT_IDX]
+            k = k[:, LEAN_CAT_IDX]
+        return c, k
+
+    tf = _tf if (keep_groups or drop_groups or lean) else None
     embs, _ = fast_embed_runs(
         model, tensors_dir, rids, scaler, torch.device(device),
         batch=batch, transform_fn=tf, cache=cache,
@@ -78,9 +93,13 @@ def main() -> int:
     ap.add_argument("--drop-groups", nargs="+", default=None,
                     help="S6 ablation: train without these signal groups")
     ap.add_argument("--no-aug", action="store_true", help="disable training augmentation")
+    ap.add_argument("--tier", choices=list(MODEL_TIERS), default="diamond",
+                    help="model tier: bedrock (legacy 23-ch), iron, diamond (default), netherite")
     ap.add_argument("--tag", default=None, help="optional suffix for run directory name")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
+    tier_cfg = MODEL_TIERS[args.tier]
+    args.lean = bool(tier_cfg["lean"])
     k, seed = args.fold, args.seed
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -88,7 +107,7 @@ def main() -> int:
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-    print(f"\n=== [08_train] M1-small | fold={k} seed={seed} epochs={args.epochs} | {device} ({gpu_name}) ===",
+    print(f"\n=== [08_train] {args.tier.upper()} (lean={args.lean}) | fold={k} seed={seed} epochs={args.epochs} | {device} ({gpu_name}) ===",
           flush=True)
 
     tensors = ROOT / "data" / "tensors" / manifest_hash(ROOT / "data" / "manifest.parquet")[:12]
@@ -135,7 +154,7 @@ def main() -> int:
         val_gal_ids = by_role["train"]
 
     suffix = f"-{args.tag}" if args.tag else ""
-    out_dir = ROOT / "runs" / f"{date.today()}-m1small-f{k}-s{seed}{suffix}"
+    out_dir = ROOT / "runs" / f"{date.today()}-{args.tier}-f{k}-s{seed}{suffix}"
     out_dir.mkdir(parents=True, exist_ok=True)
     log_f = open(out_dir / "train_log.jsonl", "a")
     try:
@@ -144,7 +163,8 @@ def main() -> int:
     except Exception:
         tb = None
 
-    model, head = m1_small().to(device), AAMHead(64, len(ds.players)).to(device)
+    model = build_model(args.tier).to(device)
+    head = AAMHead(tier_cfg["emb_dim"], len(ds.players)).to(device)
     # weight decay only on non-BN, non-bias params (SPEC 9.1b)
     decay, nodecay = [], []
     for mod in (model, head):
@@ -228,6 +248,9 @@ def main() -> int:
                 X[:, :, drop_cont_idx] = 0.0
             for j in drop_cat_idx:
                 C[:, :, j] = CAT_UNKNOWN[CAT_CHANNELS[j]]
+            if args.lean:
+                X = X[:, :, LEAN_CONT_IDX]
+                C = C[:, :, LEAN_CAT_IDX]
             lr = set_lr(step)
             opt.zero_grad(set_to_none=True)
             head.set_step(step)
@@ -248,18 +271,21 @@ def main() -> int:
         rank1 = val_eer = None
         if eval_epoch:
             ge = embed_runs(model, tensors, val_gal_ids, scaler, device=device,
-                            keep_groups=args.keep_groups, drop_groups=args.drop_groups, cache=ds.cache)
+                            keep_groups=args.keep_groups, drop_groups=args.drop_groups,
+                            cache=ds.cache, lean=args.lean)
             cents = gallery_centroids(np.stack(list(ge.values())),
                                       np.array([m.loc[r, "player_pseudo_id"] for r in ge]))
             pids = np.array(sorted(cents))
             Cm = np.stack([cents[p] for p in pids])
             ve = embed_runs(model, tensors, by_role["val"], scaler, device=device,
-                            keep_groups=args.keep_groups, drop_groups=args.drop_groups, cache=ds.cache)
+                            keep_groups=args.keep_groups, drop_groups=args.drop_groups,
+                            cache=ds.cache, lean=args.lean)
             S = cosine_scores(np.stack(list(ve.values())), Cm)
             tp = np.array([m.loc[r, "player_pseudo_id"] for r in ve])
             rank1 = float(np.mean(pids[S.argmax(1)] == tp))
             ue = embed_runs(model, tensors, unk_ids, scaler, device=device,
-                            keep_groups=args.keep_groups, drop_groups=args.drop_groups, cache=ds.cache)
+                            keep_groups=args.keep_groups, drop_groups=args.drop_groups,
+                            cache=ds.cache, lean=args.lean)
             genuine = np.array([S[i, np.where(pids == tp[i])[0][0]] for i in range(len(S))])
             stranger = cosine_scores(np.stack(list(ue.values())), Cm).max(1) if ue else np.array([0.5])
             val_eer = eer(genuine, stranger)
@@ -282,7 +308,9 @@ def main() -> int:
                 status = "*BEST"
                 torch.save({"model": model.state_dict(), "head": head.state_dict(),
                             "epoch": epoch, "val_eer": val_eer, "scaler_med": scaler.median_,
-                            "scaler_iqr": scaler.iqr_, "players": ds.players},
+                            "scaler_iqr": scaler.iqr_, "players": ds.players,
+                            "tier": args.tier, "lean": bool(args.lean),
+                            "emb_dim": tier_cfg["emb_dim"]},
                            out_dir / "best.pt")
             else:
                 bad_epochs += 1

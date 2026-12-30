@@ -33,11 +33,12 @@ class ResidualBlock(nn.Module):
 
 class M1(nn.Module):
     def __init__(self, channels: int = 64, dilations=(1, 2, 4, 8, 16),
-                 emb_dim: int = 64):
+                 emb_dim: int = 64, n_cont: int = N_CONT,
+                 cat_vocab: list[int] | tuple[int, ...] = tuple(CAT_VOCAB)):
         super().__init__()
         self.cat_emb = nn.ModuleList(
-            nn.Embedding(v, CAT_EMB_DIM) for v in CAT_VOCAB)
-        in_ch = N_CONT + len(CAT_VOCAB) * CAT_EMB_DIM
+            nn.Embedding(v, CAT_EMB_DIM) for v in cat_vocab)
+        in_ch = n_cont + len(cat_vocab) * CAT_EMB_DIM
         self.stem = nn.Sequential(
             nn.Conv1d(in_ch, channels, 5, padding=2), nn.BatchNorm1d(channels), nn.GELU())
         self.blocks = nn.ModuleList(ResidualBlock(channels, d) for d in dilations)
@@ -62,9 +63,48 @@ class M1(nn.Module):
         return rf
 
 
-def m1_small() -> M1:
-    return M1(channels=64, dilations=(1, 2, 4, 8, 16))
+def m1_small(n_cont: int = N_CONT,
+             cat_vocab: list[int] | tuple[int, ...] = tuple(CAT_VOCAB)) -> M1:
+    return M1(channels=64, dilations=(1, 2, 4, 8, 16), n_cont=n_cont, cat_vocab=cat_vocab)
+
+
+def m1_lean() -> M1:
+    """Lean M1-small (13 cont + 3 cat = 25 input channels; drops setup/context/zero-impact)."""
+    return M1(channels=64, dilations=(1, 2, 4, 8, 16), n_cont=13, cat_vocab=(9, 10, 4))
 
 
 def m1_tiny() -> M1:
     return M1(channels=32, dilations=(1, 2, 4))
+
+
+MODEL_TIERS: dict[str, dict] = {
+    "bedrock":   {"channels": 64,  "dilations": (1, 2, 4, 8, 16), "emb_dim": 64,  "lean": False},
+    "iron":      {"channels": 48,  "dilations": (1, 2, 4, 8, 16), "emb_dim": 64,  "lean": True},
+    "diamond":   {"channels": 64,  "dilations": (1, 2, 4, 8, 16), "emb_dim": 64,  "lean": True},
+    "netherite": {"channels": 128, "dilations": (1, 2, 4, 8, 16), "emb_dim": 128, "lean": True},
+}
+
+
+def build_model(tier: str = "diamond") -> M1:
+    """Build a named M1 model tier (bedrock=legacy 23-ch; iron/diamond/netherite=lean 16-ch)."""
+    if tier not in MODEL_TIERS:
+        raise ValueError(f"Unknown model tier {tier!r}; choose from {sorted(MODEL_TIERS)}")
+    cfg = MODEL_TIERS[tier]
+    n_cont = 13 if cfg["lean"] else N_CONT
+    cat_vocab = (9, 10, 4) if cfg["lean"] else tuple(CAT_VOCAB)
+    return M1(
+        channels=cfg["channels"],
+        dilations=cfg["dilations"],
+        emb_dim=cfg["emb_dim"],
+        n_cont=n_cont,
+        cat_vocab=cat_vocab,
+    )
+
+
+def model_from_ckpt(ckpt: dict) -> tuple[M1, bool]:
+    """Reconstruct the exact M1 architecture from a saved checkpoint dict. Returns (model, lean)."""
+    tier = ckpt.get("tier")
+    if tier in MODEL_TIERS:
+        return build_model(tier), bool(MODEL_TIERS[tier]["lean"])
+    lean = bool(ckpt.get("lean", False))
+    return build_model("diamond" if lean else "bedrock"), lean

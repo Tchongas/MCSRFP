@@ -347,6 +347,16 @@ Newest entries at the bottom. Numbers are produced by running code; provenance n
   - `mcsrfp prod-ingest <dir> --ckpt <best.pt> [--db data/prod.sqlite3] [--backup PATH]` — single-pass in-memory `.rrf` → tensor → GPU embedding → SQLite WAL (zero `.npz` files written).
   - `mcsrfp check <file.rrf> --ckpt <best.pt> [--db data/prod.sqlite3]` — instant suspect check returning top-K players, matched temporal bin (`old`/`middle`/`recent`), and calibrated verdict.
   - `mcsrfp prod-reembed <dir> --ckpt <new_best.pt> --db <new.sqlite3>` — one-command full re-embed if you ever swap to a new checkpoint.
+
+### 2026-12-29 — Lean 16-Channel Model (`--lean`) & `timelines.json` Skip
+- Defined `LEAN_CONT_IDX` (13 cont) + `LEAN_CAT_IDX` (3 cat: `pose`, `held_slot`, `perspective`) in `tensorize.py`, dropping the 7 zero-impact/shortcut channels (`pitch`, `cam_mask`, `use`, `piechart_flag`, `render_distance`, `world`, `phase_id`; `movement` retained pending dedicated retrain test).
+- Added `m1_lean()` / configurable `n_cont` & `cat_vocab` to `tcn.py` and `--lean` flag to `08_train.py` (saves `"lean": True` in `best.pt`).
+- Updated `LiveEmbedder` (`prod/pipeline.py`) to auto-detect `lean` checkpoints: skips reading `timelines.json` and skips `phase_ids()` completely (~35% smaller input tensor, 100% immune to `render_distance`). Backward-compatible with existing 23-channel checkpoints.
+- **Model Tier Family (`MODEL_TIERS` in `tcn.py`, `--tier` in `08_train.py`):**
+  - `bedrock` — frozen legacy 23-ch baseline (`64` ch, `64`-d emb, ~230k params; `s44-60ep` fallback).
+  - `iron` — lean 16-ch light/fast tier (`48` ch, `64`-d emb, ~125k params).
+  - `diamond` — lean 16-ch balanced default tier (`64` ch, `64`-d emb, ~224k params).
+  - `netherite` — lean 16-ch flagship tier (`128` ch, `128`-d emb, ~0.90M params; trained with higher steps/epochs).
 - **Further optimizations & tooling added:**
   - Cached `WindowDataset.__len__` (fixed 284M dict lookups/epoch bottleneck).
   - Shared `fast_embed_runs()` (`batch=512`, cross-run batching + `fp16` AMP) across `08_train`, `09_gate_m`, `10_ablate`, `11_s7_eval`; query-run RAM caching in `10_ablate.py`; `--batch 256` + `--tag 60ep` in `colab_runner.ipynb`; 23-channel individual mechanic ablation (`--mode channels`); cleaner console logs across all 4 scripts.
