@@ -82,6 +82,38 @@ def cosine_scores(query: np.ndarray, centroids: np.ndarray) -> np.ndarray:
     return l2_normalize(query) @ l2_normalize(centroids).T
 
 
+def as_norm_scores(
+    query: np.ndarray,
+    centroids: np.ndarray,
+    cohort: np.ndarray,
+    *,
+    top_k: int | None = 50,
+) -> np.ndarray:
+    """Adaptive Symmetric Cohort Score Normalization (AS-norm, SPEC 9.1b).
+
+    Normalizes raw cosine S(q, g) against how q and g typically score against a
+    fixed cohort of other players: 0.5 * ((S - mu_q)/std_q + (S - mu_g)/std_g).
+    """
+    q = l2_normalize(np.asarray(query))
+    g = l2_normalize(np.asarray(centroids))
+    c = l2_normalize(np.asarray(cohort))
+    S = q @ g.T
+    if len(c) < 2:
+        return S
+
+    q_c = q @ c.T  # (n_q, n_c)
+    g_c = g @ c.T  # (n_g, n_c)
+    if top_k is not None and 2 <= top_k < len(c):
+        q_c = np.sort(q_c, axis=1)[:, -top_k:]
+        g_c = np.sort(g_c, axis=1)[:, -top_k:]
+
+    mu_q = q_c.mean(axis=1, keepdims=True)
+    sd_q = np.maximum(q_c.std(axis=1, keepdims=True), 1e-4)
+    mu_g = g_c.mean(axis=1, keepdims=True).T
+    sd_g = np.maximum(g_c.std(axis=1, keepdims=True).T, 1e-4)
+    return 0.5 * ((S - mu_q) / sd_q + (S - mu_g) / sd_g)
+
+
 def best_match(scores: np.ndarray, players: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """(best player id, best score) per query."""
     i = scores.argmax(axis=1)

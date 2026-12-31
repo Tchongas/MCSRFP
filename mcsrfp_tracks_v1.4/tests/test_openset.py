@@ -95,3 +95,28 @@ def test_temporal_prototypes_handle_drifting_player():
     c_single = gallery_centroids(emb, pids)
     S_single = cosine_scores(q, np.stack([c_single["A"], c_single["B"]]))
     assert S_single[0, 0] < 0.7 and S_proto[0, 0] > 0.99
+
+
+def test_as_norm_penalizes_generic_stranger():
+    from mcsrfp.eval.openset import as_norm_scores
+
+    rng = np.random.default_rng(0)
+    # Cohort of 40 players clustered around dim 0 (generic direction)
+    cohort = rng.normal(0, 0.15, size=(40, 16))
+    cohort[:, 0] += 1.0
+    # Gallery: player X at dim 1, player Y at dim 2
+    g = np.zeros((2, 16))
+    g[0, 1] = 1.0
+    g[1, 2] = 1.0
+    # Generic stranger shares dim 0 (high cohort mean) + some dim 1
+    q_generic = np.zeros((1, 16))
+    q_generic[0, 0] = 0.75
+    q_generic[0, 1] = 0.66
+    # Unique real match at dim 1 (low cohort mean) + small dim 3
+    q_real = np.zeros((1, 16))
+    q_real[0, 1] = 0.66
+    q_real[0, 3] = 0.75
+
+    s_gen = as_norm_scores(q_generic, g, cohort, top_k=20)[0, 0]
+    s_real = as_norm_scores(q_real, g, cohort, top_k=20)[0, 0]
+    assert s_real > s_gen + 1.0  # same raw cosine (~0.66), but real match scores much higher

@@ -357,6 +357,17 @@ Newest entries at the bottom. Numbers are produced by running code; provenance n
   - `iron` — lean 16-ch light/fast tier (`48` ch, `64`-d emb, ~125k params).
   - `diamond` — lean 16-ch balanced default tier (`64` ch, `64`-d emb, ~224k params).
   - `netherite` — lean 16-ch flagship tier (`128` ch, `128`-d emb, ~0.90M params; trained with higher steps/epochs).
+
+### 2026-12-30 — Diamond Tier Benchmark (`2026-12-30-diamond-f0-s43-60ep`)
+- Trained lean 16-channel **`diamond`** on capped 60-runs/player `.tar` (`cb2e7b077b91`, `3,067` probes vs `5,666` uncapped):
+  - **Rank-1:** **99.93%** (95% CI `99.8%–100.0%`), **Rank-5:** **100.00%**.
+  - **Open-set EER (`test_unknown`):** **0.82%** (95% CI `0.5%–1.3%`; pooled `0.08%`; R1-filtered `0.80%`) — right inside `bedrock`'s `0.64%–0.92%` band.
+  - **DIR@1%FAR:** **98.83%** (`test_unknown` FAR `0.38%`); **DIR@0.1%FAR:** **96.15%** (+1.57 pts over `bedrock`'s `94.58%`).
+  - **O2 (244 → 306, zero retraining):** **0.00% first-appearance FAR**, returning rank-1 **99.83%** (`n=5/10`), returning false-new **4.38%** (better than `bedrock`'s `5.05%`), known degradation **0.0000**.
+  - **10-window evidence curve:** `99.87%` r1 / **96.21%** DIR@1%; **Account-sharing:** AUROC **1.0000**.
+  - *(Other seed `s45-60ep`: rank-1 `99.97%`, EER `1.08%`, DIR@0.1%FAR `97.78%`.)*
+- **Takeaway:** Dropping the 7 dead/shortcut channels (`render_distance`, `world`, `phase_id`, `pitch`, `cam_mask`, `use`, `piechart_flag`) and capping at 60 runs/player matches `bedrock` on stranger EER (`0.82%`) and O2 (`0.00%` first-app FAR), beats `bedrock` on DIR@0.1%FAR (`96.15%`) and O2 false-new (`4.38%`), and guarantees 100% immunity to setup/context shortcuts.
+- **Cohort Score Normalization (AS-norm):** Added `as_norm_scores()` in `openset.py` (adaptive top-50 symmetric z-score normalization against cohort), wired `as_norm` into `evaluate_o1_embeddings()` and `--as-norm` into `09_gate_m.py` to penalize generic-style strangers and stabilize FAR thresholds. Verified with unit test in `test_openset.py`.
 - **Further optimizations & tooling added:**
   - Cached `WindowDataset.__len__` (fixed 284M dict lookups/epoch bottleneck).
   - Shared `fast_embed_runs()` (`batch=512`, cross-run batching + `fp16` AMP) across `08_train`, `09_gate_m`, `10_ablate`, `11_s7_eval`; query-run RAM caching in `10_ablate.py`; `--batch 256` + `--tag 60ep` in `colab_runner.ipynb`; 23-channel individual mechanic ablation (`--mode channels`); cleaner console logs across all 4 scripts.

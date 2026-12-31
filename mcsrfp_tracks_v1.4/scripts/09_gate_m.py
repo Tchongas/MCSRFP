@@ -60,6 +60,7 @@ def eval_checkpoint(
     *,
     exclude_r1_gt: int | None = None,
     n_boot: int = 1000,
+    as_norm: bool = False,
 ) -> dict:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     m = manifest.set_index("run_id")
@@ -116,6 +117,7 @@ def eval_checkpoint(
         cas_emb,
         n_boot=n_boot,
         seed=42,
+        as_norm=as_norm,
     )
     res["ckpt"] = str(ckpt_path)
     res["epoch"] = int(ckpt.get("epoch", -1))
@@ -132,6 +134,8 @@ def main() -> int:
     ap.add_argument("--gate", default="configs/gate_m.yaml")
     ap.add_argument("--m0-results", default=None, help="Optional Gate Q results.json for M0 EER")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--as-norm", action="store_true",
+                    help="apply Adaptive Symmetric Cohort Score Normalization (AS-norm)")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -159,13 +163,14 @@ def main() -> int:
     for idx, cp in enumerate(args.ckpts, 1):
         p = Path(cp) if Path(cp).is_absolute() else ROOT / cp
         print(f"  [{idx}/{len(args.ckpts)}] {p.parent.name}: evaluating all runs...", flush=True)
-        r_all = eval_checkpoint(p, args.fold, manifest, players, runs, tensors_dir, device)
+        r_all = eval_checkpoint(p, args.fold, manifest, players, runs, tensors_dir, device, as_norm=args.as_norm)
         seed_results.append(r_all)
         print(f"       -> rank-1={r_all['rank1']*100:.2f}%  EER={r_all['eer_strangers']*100:.2f}%  DIR@1%={r_all['dir1']*100:.2f}%",
               flush=True)
         print(f"  [{idx}/{len(args.ckpts)}] {p.parent.name}: evaluating excl. R1 > 100 ticks...", flush=True)
         seed_results_no_r1.append(
-            eval_checkpoint(p, args.fold, manifest, players, runs, tensors_dir, device, exclude_r1_gt=100)
+            eval_checkpoint(p, args.fold, manifest, players, runs, tensors_dir, device,
+                            exclude_r1_gt=100, as_norm=args.as_norm)
         )
 
     passed, checks = check_gate_m(seed_results, gate_cfg, m0_eer=m0_eer)

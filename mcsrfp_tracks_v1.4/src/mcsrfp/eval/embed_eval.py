@@ -9,6 +9,7 @@ import torch.nn.functional as Fn
 
 from mcsrfp.data.dataset import RobustScaler, WindowDataset
 from mcsrfp.eval.openset import (
+    as_norm_scores,
     bootstrap_players,
     cosine_scores,
     dir_at_far,
@@ -29,6 +30,7 @@ def evaluate_o1_embeddings(
     *,
     n_boot: int = 1000,
     seed: int = 42,
+    as_norm: bool = False,
 ) -> dict:
     """Evaluate protocol O1 on pre-computed run-level embeddings.
 
@@ -43,7 +45,12 @@ def evaluate_o1_embeddings(
     pids = np.array(sorted(cents))
     C = np.stack([cents[p] for p in pids])
 
-    S = cosine_scores(probe_emb, C)
+    def _score(q: np.ndarray) -> np.ndarray:
+        if as_norm:
+            return as_norm_scores(q, C, C, top_k=50)
+        return cosine_scores(q, C)
+
+    S = _score(probe_emb)
     pid_to_col = {p: i for i, p in enumerate(pids)}
     own = np.array([pid_to_col[p] for p in probe_pids])
     genuine = S[np.arange(len(S)), own]
@@ -54,8 +61,8 @@ def evaluate_o1_embeddings(
     eer_pooled = eer(genuine, imp_mat[~np.isnan(imp_mat)])
 
     # Open-set stranger EER: genuine probe scores vs test_unknown best centroid scores
-    val_best = cosine_scores(val_unk_emb, C).max(axis=1) if len(val_unk_emb) else np.empty(0)
-    test_best = cosine_scores(test_unk_emb, C).max(axis=1) if len(test_unk_emb) else np.empty(0)
+    val_best = _score(val_unk_emb).max(axis=1) if len(val_unk_emb) else np.empty(0)
+    test_best = _score(test_unk_emb).max(axis=1) if len(test_unk_emb) else np.empty(0)
     eer_strangers = eer(genuine, test_best)
 
     # Rank-1 / Rank-5
@@ -71,7 +78,7 @@ def evaluate_o1_embeddings(
     casual_far1 = casual_far01 = float("nan")
     n_casual = 0
     if casual_emb is not None and len(casual_emb) > 0:
-        cas_best = cosine_scores(casual_emb, C).max(axis=1)
+        cas_best = _score(casual_emb).max(axis=1)
         casual_far1 = float(np.mean(cas_best >= thr1))
         casual_far01 = float(np.mean(cas_best >= thr01))
         n_casual = len(casual_emb)

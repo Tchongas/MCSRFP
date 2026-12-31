@@ -300,7 +300,7 @@ Residual block: Conv1d(k=5, dilation d) then BatchNorm, GELU, Dropout(0.1), a se
 - **Hard-negative batches (`hardneg_batches`).** Each epoch, build batches by picking a player and filling the rest of the players of the batch from that player's nearest classes (largest cosine between AAM class vectors, refreshed every epoch). The loss then sees confusable players more often. Risk: a "hard negative" can be the same person under another account, which pulls true alts apart; the suspicious-pairs audit (7.5) and the controlled alt set check this. Only after the plain model works.
 - Wider or deeper TCN; different dilation schedule; attention pooling instead of mean and standard deviation.
 - Longer windows (120 s) or multi-crop averaging at test time.
-- Cohort score normalization (subtract a stranger-cohort mean score before the threshold) and several prototypes per player.
+- Cohort score normalization (subtract a stranger-cohort mean score before the threshold) **[done: `as_norm_scores` in `openset.py`, `--as-norm` in `09_gate_m.py`]** and several prototypes per player **[done: `gallery_temporal_prototypes` in `openset.py`, `EmbeddingStore` in `prod/store.py`]**.
 - Sub-center AAM; transformer encoder (M2).
 
 ### 9.2 The ablation study (the second thesis contribution)
