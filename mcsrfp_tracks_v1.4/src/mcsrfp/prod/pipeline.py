@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -101,8 +102,18 @@ class LiveEmbedder:
         norm = float(np.linalg.norm(mean_v))
         return (mean_v / max(norm, 1e-12)).astype(np.float32), len(vecs_x)
 
-    def embed_rrf(self, rrf_path: str | Path) -> list[dict]:
-        """Decode one .rrf in memory, tensorize, and return one embedding dict per player."""
+    def embed_rrf(
+        self,
+        rrf_path: str | Path,
+        *,
+        min_match_elo: int = 0,
+        min_meta_version: int = 0,
+    ) -> list[dict]:
+        """Decode one .rrf in memory, tensorize, and return one embedding dict per player.
+
+        If min_match_elo > 0, checks meta.json first (<1 ms) and returns [] if no player
+        in the match has eloRate >= min_match_elo (avoids decompressing replay.rpd).
+        """
         from rrf.chunks import iter_chunks
         from rrf.container import open_replay
         from rrf.records import decode_chunk
@@ -110,6 +121,12 @@ class LiveEmbedder:
         path = Path(rrf_path)
         with zipfile.ZipFile(path) as zf:
             meta = json.loads(zf.read("meta.json"))
+            if min_meta_version > 0 and int(meta.get("version") or 0) < min_meta_version:
+                return []
+            if min_match_elo > 0:
+                elos = [int(p["eloRate"]) for p in meta.get("players", []) if p.get("eloRate") is not None]
+                if not elos or max(elos) < min_match_elo:
+                    return []
             timelines = []
             if not self.lean:
                 try:
@@ -168,48 +185,79 @@ class LiveEmbedder:
         salt: str | None = None,
         batch_size: int = 25,
         backup_to: str | Path | None = None,
+        min_match_elo: int = 0,
+        min_meta_version: int = 0,
+        max_files: int = 0,
+        verbose: bool = True,
     ) -> dict:
-        """Micro-batched single-pass ingest of all .rrf files in `folder` into `store`."""
-        files = sorted(Path(folder).glob("*.rrf"))
+        """Micro-batched single-pass ingest of new .rrf files in `folder` into `store`.
+
+        When `max_files > 0`, takes the `max_files` newest unseen .rrf files (by mtime).
+        """
+        already = store.known_files()
+        files = [f for f in Path(folder).glob("*.rrf") if f.name not in already]
+        # Newest files first so max_files prioritizes recent replays
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        if max_files > 0 and len(files) > max_files:
+            files = files[:max_files]
+        total = len(files)
+        if verbose and total > 0:
+            print(f"[prod-ingest] {total} new .rrf files to process "
+                  f"(min_elo={min_match_elo}, batch={batch_size}, device={self.device})",
+                  flush=True)
+
         n_ok, n_skip, n_runs = 0, 0, 0
         pending: list[dict] = []
+        pending_files: list[str] = []
+        t0 = time.time()
 
         def _flush():
             nonlocal n_runs
-            if not pending:
-                return
-            store.add_runs(pending)
-            n_runs += len(pending)
-            pending.clear()
+            if pending:
+                store.add_runs(pending)
+                n_runs += len(pending)
+                pending.clear()
+            if pending_files:
+                with store.conn:
+                    for fn in pending_files:
+                        store.mark_file_seen(fn)
+                pending_files.clear()
             if backup_to is not None:
                 store.backup_to(backup_to)
 
         for idx, f in enumerate(files, 1):
-            if store.is_skipped(f.name):
-                continue
             try:
-                rows = self.embed_rrf(f)
+                rows = self.embed_rrf(
+                    f, min_match_elo=min_match_elo, min_meta_version=min_meta_version
+                )
             except Exception as exc:  # noqa: BLE001
                 store.mark_skipped(f.name, str(exc)[:200])
                 n_skip += 1
-                continue
-            if not rows:
-                store.mark_skipped(f.name, "no_valid_windows")
-                n_skip += 1
-                continue
-            for r in rows:
-                pid = pseudo_id(salt, r["player_uuid"]) if salt else r["player_uuid"]
-                pending.append({
-                    "run_id": r["run_id"],
-                    "player_id": pid,
-                    "date_ms": r["date_ms"],
-                    "emb": r["emb"],
-                    "source_file": r["source_file"],
-                })
-            n_ok += 1
-            if idx % batch_size == 0:
+            else:
+                if not rows:
+                    store.mark_skipped(f.name, "filtered_or_no_valid_windows")
+                    n_skip += 1
+                else:
+                    for r in rows:
+                        pid = pseudo_id(salt, r["player_uuid"]) if salt else r["player_uuid"]
+                        pending.append({
+                            "run_id": r["run_id"],
+                            "player_id": pid,
+                            "date_ms": r["date_ms"],
+                            "emb": r["emb"],
+                            "source_file": r["source_file"],
+                        })
+                    pending_files.append(f.name)
+                    n_ok += 1
+            if idx % batch_size == 0 or idx == total:
                 _flush()
-        _flush()
+                if verbose:
+                    dt = max(time.time() - t0, 1e-3)
+                    rate = idx / dt
+                    eta = (total - idx) / max(rate, 1e-3)
+                    print(f"  [{idx:4d}/{total}] ok={n_ok} runs={n_runs} skipped={n_skip} "
+                          f"| {rate:4.1f} files/s | elapsed={dt:5.0f}s | eta={eta:4.0f}s",
+                          flush=True)
         return {"files_ok": n_ok, "files_skipped": n_skip, "runs_embedded": n_runs}
 
     def check_rrf(self, rrf_path: str | Path, store: EmbeddingStore, *, top_k: int = 5) -> list[dict]:

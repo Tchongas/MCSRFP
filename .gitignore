@@ -50,3 +50,4 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+live_fetched_ids.txt

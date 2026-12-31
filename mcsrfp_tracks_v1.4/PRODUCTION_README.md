@@ -39,11 +39,17 @@ My Drive / mcsrfp /
 # 1. Install (inside TCC virtualenv or any Python 3.11+ env)
 pip install -e . pyarrow pyyaml scikit-learn tabulate zstandard rich
 
-# 2. Ingest a folder of .rrf replays (single-pass in RAM, capped at 20 old + 20 mid + 20 recent per player)
+# 2. One-shot ingest of a folder of .rrf replays (skips already-seen files in O(1))
 mcsrfp prod-ingest /path/to/replays --ckpt runs/<tier>/best.pt --db data/prod.sqlite3 --max-runs 60
+
+# 2b. 24/7 continuous watcher (Ctrl+C safe; polls every 60s, embeds only new .rrf files)
+mcsrfp prod-watch /path/to/replays --ckpt runs/<tier>/best.pt --db data/prod.sqlite3 --interval 60
 
 # 3. Check a suspect .rrf (~1-2s, returns top-K players + old/middle/recent bin + verdict)
 mcsrfp check /path/to/suspect.rrf --ckpt runs/<tier>/best.pt --db data/prod.sqlite3
+
+# 3b. List Top-20 most similar player pairs across the entire SQLite database
+mcsrfp prod-pairs --db data/prod.sqlite3 --topk 20
 
 # 4. Re-embed everything if you ever swap to a new checkpoint
 mcsrfp prod-reembed /path/to/replays --ckpt runs/<new_tier>/best.pt --db data/prod_v2.sqlite3

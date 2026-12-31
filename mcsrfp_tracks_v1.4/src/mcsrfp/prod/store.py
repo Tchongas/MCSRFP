@@ -84,6 +84,10 @@ class EmbeddingStore:
             CREATE TABLE IF NOT EXISTS seen_runs (
                 run_id TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS seen_files (
+                source_file TEXT PRIMARY KEY,
+                ts INTEGER
+            );
             """
         )
         self.conn.commit()
@@ -110,6 +114,40 @@ class EmbeddingStore:
             "SELECT 1 FROM skipped WHERE source_file = ?", (source_file,)
         ).fetchone()
         return row is not None
+
+    def mark_file_seen(self, source_file: str) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO seen_files(source_file, ts) VALUES (?, ?)",
+            (source_file, int(time.time())),
+        )
+
+    def known_files(self) -> set[str]:
+        """All source_file names already ingested or skipped (for O(1) watcher filtering)."""
+        r1 = {r[0] for r in self.conn.execute("SELECT source_file FROM seen_files")}
+        r2 = {r[0] for r in self.conn.execute("SELECT source_file FROM skipped")}
+        return r1 | r2
+
+    def top_similar_pairs(self, top_k: int = 20) -> list[dict]:
+        """Return top-K most similar distinct player pairs across all old/mid/recent prototypes."""
+        self._refresh_matrix()
+        if len(self._proto_mat) < 2:
+            return []
+        S = self._proto_mat @ self._proto_mat.T
+        pids = self._proto_pids
+        best: dict[tuple[str, str], float] = {}
+        for i in range(len(pids)):
+            for j in range(i + 1, len(pids)):
+                if pids[i] == pids[j]:
+                    continue
+                pair = (str(pids[i]), str(pids[j])) if pids[i] < pids[j] else (str(pids[j]), str(pids[i]))
+                s = float(S[i, j])
+                if s > best.get(pair, -1.0):
+                    best[pair] = s
+        ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+        return [
+            {"player_a": a, "player_b": b, "cosine": sc, "verdict": self._verdict(sc)}
+            for (a, b), sc in ranked
+        ]
 
     def add_runs(self, records: list[dict]) -> set[str]:
         """Batch-insert new run embeddings in 1 transaction, enforce 3-block per-player cap,

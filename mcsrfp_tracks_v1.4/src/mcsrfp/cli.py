@@ -199,6 +199,8 @@ def _help() -> int:
     t.add_row("map [--ckpt]", "2-D player map -> high-res PNG")
     t.add_row("update", "refresh selection/tracks/manifest/protocol/tensors")
     t.add_row("prod-ingest <dir> --ckpt <best.pt>", "single-pass .rrf -> SQLite WAL vector store")
+    t.add_row("prod-watch <dir> --ckpt <best.pt>", "24/7 watcher: auto-ingest new .rrf files")
+    t.add_row("prod-pairs [--db] [--topk]", "top-k most similar player pairs from SQLite")
     t.add_row("check <file.rrf> --ckpt <best.pt>", "instant suspect .rrf check with verdict")
     t.add_row("prod-reembed <dir> --ckpt <best.pt>", "rebuild fresh SQLite DB for a new checkpoint")
     CON.print(t)
@@ -424,44 +426,157 @@ def _read_salt(root: Path) -> str | None:
     return p.read_text(encoding="utf-8").strip() if p.exists() else None
 
 
+def _load_prod_cfg(root: Path, cfg_path: Path | None) -> dict:
+    import yaml
+    p = cfg_path if cfg_path else (root / "configs" / "prod.yaml")
+    if p and p.exists():
+        return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    return {}
+
+
+def _resolve_prod_args(root: Path, args) -> dict:
+    cfg = _load_prod_cfg(root, getattr(args, "config", None))
+    flt = cfg.get("filters") or {}
+    ckpt_raw = getattr(args, "ckpt", None) or cfg.get("ckpt")
+    if not ckpt_raw:
+        raise SystemExit("Provide --ckpt or set `ckpt:` in configs/prod.yaml")
+    ckpt = Path(ckpt_raw)
+    if not ckpt.is_absolute():
+        ckpt = root / ckpt
+    folder_raw = getattr(args, "folder", None) or cfg.get("replays_dir")
+    folder = Path(folder_raw) if folder_raw else None
+    if folder and not folder.is_absolute():
+        folder = root / folder
+    db_raw = getattr(args, "db", None) or cfg.get("db") or "data/prod.sqlite3"
+    db_path = Path(db_raw)
+    if not db_path.is_absolute():
+        db_path = root / db_path
+    backup_raw = getattr(args, "backup", None) or cfg.get("backup")
+    backup = Path(backup_raw) if backup_raw else None
+    return {
+        "ckpt": ckpt,
+        "folder": folder,
+        "db": db_path,
+        "backup": backup,
+        "max_runs": getattr(args, "max_runs", None) or int(cfg.get("max_runs_per_player", 60)),
+        "batch_size": getattr(args, "batch_size", None) or int(cfg.get("batch_size", 25)),
+        "interval": getattr(args, "interval", None) or int(cfg.get("watch_interval_sec", 60)),
+        "thr_1pct": float(cfg.get("thr_1pct", 0.747)),
+        "thr_01pct": float(cfg.get("thr_01pct", 0.820)),
+        "min_match_elo": int(flt.get("min_match_elo", 0)),
+        "min_meta_version": int(flt.get("min_meta_version", 0)),
+        "max_files": getattr(args, "limit", None) if getattr(args, "limit", None) is not None else int(flt.get("max_files", 0)),
+    }
+
+
 def cmd_prod_ingest(root: Path, args) -> int:
     from .prod import EmbeddingStore, LiveEmbedder
 
-    ckpt = args.ckpt if args.ckpt.is_absolute() else root / args.ckpt
-    db_path = args.db or (root / "data" / "prod.sqlite3")
-    embedder = LiveEmbedder(ckpt)
-    store = EmbeddingStore(db_path, max_runs_per_player=args.max_runs, model_id=embedder.model_id)
+    p = _resolve_prod_args(root, args)
+    embedder = LiveEmbedder(p["ckpt"])
+    store = EmbeddingStore(
+        p["db"], max_runs_per_player=p["max_runs"], model_id=embedder.model_id,
+        thr_1pct=p["thr_1pct"], thr_01pct=p["thr_01pct"],
+    )
     try:
         res = embedder.ingest_folder(
-            args.folder, store, salt=_read_salt(root),
-            batch_size=args.batch_size, backup_to=args.backup,
+            p["folder"], store, salt=_read_salt(root),
+            batch_size=p["batch_size"], backup_to=p["backup"],
+            min_match_elo=p["min_match_elo"], min_meta_version=p["min_meta_version"],
+            max_files=p["max_files"], verbose=not getattr(args, "json", False),
         )
-        data = {**res, "store": store.stats(), "db": str(db_path)}
+        data = {**res, "store": store.stats(), "db": str(p["db"])}
     finally:
         store.close()
     _out(args, data, lambda: CON.print(
         f"[bold green]ingested[/bold green] files_ok={data['files_ok']} skipped={data['files_skipped']} "
-        f"runs={data['runs_embedded']} | store={data['store']['n_players']} players, "
-        f"{data['store']['n_runs']} runs ({data['store']['size_mb']} MB) -> {db_path}"
+        f"runs={data['runs_embedded']} (min_elo={p['min_match_elo']}) | store={data['store']['n_players']} players, "
+        f"{data['store']['n_runs']} runs ({data['store']['size_mb']} MB) -> {p['db']}"
     ))
     return 0
 
 
 def cmd_prod_reembed(root: Path, args) -> int:
-    if args.db.exists():
-        args.db.unlink()
+    p = _resolve_prod_args(root, args)
+    if p["db"].exists():
+        p["db"].unlink()
     return cmd_prod_ingest(root, args)
+
+
+def cmd_prod_watch(root: Path, args) -> int:
+    import time
+    from datetime import datetime
+    from .prod import EmbeddingStore, LiveEmbedder
+
+    p = _resolve_prod_args(root, args)
+    embedder = LiveEmbedder(p["ckpt"])
+    store = EmbeddingStore(
+        p["db"], max_runs_per_player=p["max_runs"], model_id=embedder.model_id,
+        thr_1pct=p["thr_1pct"], thr_01pct=p["thr_01pct"],
+    )
+    salt = _read_salt(root)
+    CON.print(
+        f"[bold cyan]prod-watch[/bold cyan] folder={p['folder']} | ckpt={embedder.model_id} "
+        f"| db={p['db']} | min_elo={p['min_match_elo']} | interval={p['interval']}s (Ctrl+C to stop)"
+    )
+    try:
+        while True:
+            res = embedder.ingest_folder(
+                p["folder"], store, salt=salt,
+                batch_size=p["batch_size"], backup_to=p["backup"],
+                min_match_elo=p["min_match_elo"], min_meta_version=p["min_meta_version"],
+                max_files=p["max_files"], verbose=True,
+            )
+            if res["files_ok"] > 0 or res["files_skipped"] > 0:
+                st = store.stats()
+                ts = datetime.now().strftime("%H:%M:%S")
+                CON.print(
+                    f"[{ts}] +{res['files_ok']} files ({res['runs_embedded']} runs, "
+                    f"{res['files_skipped']} skipped) -> {st['n_players']} players, "
+                    f"{st['n_runs']} runs ({st['size_mb']} MB)"
+                )
+            time.sleep(p["interval"])
+    except KeyboardInterrupt:
+        CON.print("\n[yellow]prod-watch stopped cleanly.[/yellow]")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_prod_pairs(root: Path, args) -> int:
+    from .prod import EmbeddingStore
+
+    db_path = args.db or (root / "data" / "prod.sqlite3")
+    if not db_path.exists():
+        raise SystemExit(f"Missing SQLite store {db_path}. Run `mcsrfp prod-ingest` first.")
+    store = EmbeddingStore(db_path)
+    try:
+        pairs = store.top_similar_pairs(top_k=args.topk)
+        st = store.stats()
+    finally:
+        store.close()
+    lab = _labels(root, getattr(args, "hidename", False))
+    L = lambda p: lab.get(p, p)  # noqa: E731
+
+    def render():
+        CON.print(f"[dim]store: {st['n_players']} players, {st['n_runs']} runs ({st['size_mb']} MB)[/dim]")
+        t = _table(f"top-{len(pairs)} most similar player pairs", ["rank", "player A", "player B", "cosine", "verdict"])
+        for i, r in enumerate(pairs, 1):
+            t.add_row(str(i), L(r["player_a"]), L(r["player_b"]), f"{r['cosine']:+.4f}", r["verdict"])
+        CON.print(t)
+
+    _out(args, pairs, render)
+    return 0
 
 
 def cmd_check(root: Path, args) -> int:
     from .prod import EmbeddingStore, LiveEmbedder
 
-    ckpt = args.ckpt if args.ckpt.is_absolute() else root / args.ckpt
-    db_path = args.db or (root / "data" / "prod.sqlite3")
-    if not db_path.exists():
-        raise SystemExit(f"Missing SQLite store {db_path}. Run `mcsrfp prod-ingest` first.")
-    embedder = LiveEmbedder(ckpt)
-    store = EmbeddingStore(db_path)
+    p = _resolve_prod_args(root, args)
+    if not p["db"].exists():
+        raise SystemExit(f"Missing SQLite store {p['db']}. Run `mcsrfp prod-ingest` first.")
+    embedder = LiveEmbedder(p["ckpt"])
+    store = EmbeddingStore(p["db"], thr_1pct=p["thr_1pct"], thr_01pct=p["thr_01pct"])
     try:
         results = embedder.check_rrf(args.rrf_file, store, top_k=args.topk)
     finally:
@@ -528,18 +643,21 @@ def main() -> int:
     u.add_argument("--workers", type=int, default=4)
 
     pi = sub.add_parser("prod-ingest")
-    pi.add_argument("folder", type=Path)
-    pi.add_argument("--ckpt", type=Path, required=True)
+    pi.add_argument("folder", type=Path, nargs="?", default=None)
+    pi.add_argument("--config", type=Path, default=None)
+    pi.add_argument("--ckpt", type=Path, default=None)
     pi.add_argument("--db", type=Path, default=None)
-    pi.add_argument("--max-runs", type=int, default=60)
-    pi.add_argument("--batch-size", type=int, default=25)
+    pi.add_argument("--max-runs", type=int, default=None)
+    pi.add_argument("--batch-size", type=int, default=None)
+    pi.add_argument("--limit", type=int, default=None, help="max newest .rrf files to ingest (0 = all)")
     pi.add_argument("--backup", type=Path, default=None)
     pi.add_argument("--json", action="store_true")
     pi.add_argument("--no-color", action="store_true")
 
     ck = sub.add_parser("check")
     ck.add_argument("rrf_file", type=Path)
-    ck.add_argument("--ckpt", type=Path, required=True)
+    ck.add_argument("--config", type=Path, default=None)
+    ck.add_argument("--ckpt", type=Path, default=None)
     ck.add_argument("--db", type=Path, default=None)
     ck.add_argument("--topk", type=int, default=5)
     ck.add_argument("--hidename", action="store_true")
@@ -547,14 +665,33 @@ def main() -> int:
     ck.add_argument("--no-color", action="store_true")
 
     re_ = sub.add_parser("prod-reembed")
-    re_.add_argument("folder", type=Path)
-    re_.add_argument("--ckpt", type=Path, required=True)
-    re_.add_argument("--db", type=Path, required=True)
-    re_.add_argument("--max-runs", type=int, default=60)
-    re_.add_argument("--batch-size", type=int, default=25)
+    re_.add_argument("folder", type=Path, nargs="?", default=None)
+    re_.add_argument("--config", type=Path, default=None)
+    re_.add_argument("--ckpt", type=Path, default=None)
+    re_.add_argument("--db", type=Path, default=None)
+    re_.add_argument("--max-runs", type=int, default=None)
+    re_.add_argument("--batch-size", type=int, default=None)
     re_.add_argument("--backup", type=Path, default=None)
     re_.add_argument("--json", action="store_true")
     re_.add_argument("--no-color", action="store_true")
+
+    pw = sub.add_parser("prod-watch")
+    pw.add_argument("folder", type=Path, nargs="?", default=None)
+    pw.add_argument("--config", type=Path, default=None)
+    pw.add_argument("--ckpt", type=Path, default=None)
+    pw.add_argument("--db", type=Path, default=None)
+    pw.add_argument("--interval", type=int, default=None)
+    pw.add_argument("--max-runs", type=int, default=None)
+    pw.add_argument("--batch-size", type=int, default=None)
+    pw.add_argument("--backup", type=Path, default=None)
+    pw.add_argument("--no-color", action="store_true")
+
+    pp = sub.add_parser("prod-pairs")
+    pp.add_argument("--db", type=Path, default=None)
+    pp.add_argument("--topk", type=int, default=20)
+    pp.add_argument("--hidename", action="store_true")
+    pp.add_argument("--json", action="store_true")
+    pp.add_argument("--no-color", action="store_true")
 
     args = ap.parse_args()
     global CON
@@ -565,6 +702,7 @@ def main() -> int:
     return {"stats": cmd_stats, "models": cmd_models, "embed": cmd_embed,
             "similar": cmd_similar, "compare": cmd_compare, "map": cmd_map,
             "update": cmd_update, "prod-ingest": cmd_prod_ingest,
+            "prod-watch": cmd_prod_watch, "prod-pairs": cmd_prod_pairs,
             "check": cmd_check, "prod-reembed": cmd_prod_reembed}[args.cmd](root, args)
 
 

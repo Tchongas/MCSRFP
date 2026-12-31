@@ -368,6 +368,26 @@ Newest entries at the bottom. Numbers are produced by running code; provenance n
   - *(Other seed `s45-60ep`: rank-1 `99.97%`, EER `1.08%`, DIR@0.1%FAR `97.78%`.)*
 - **Takeaway:** Dropping the 7 dead/shortcut channels (`render_distance`, `world`, `phase_id`, `pitch`, `cam_mask`, `use`, `piechart_flag`) and capping at 60 runs/player matches `bedrock` on stranger EER (`0.82%`) and O2 (`0.00%` first-app FAR), beats `bedrock` on DIR@0.1%FAR (`96.15%`) and O2 false-new (`4.38%`), and guarantees 100% immunity to setup/context shortcuts.
 - **Cohort Score Normalization (AS-norm):** Added `as_norm_scores()` in `openset.py` (adaptive top-50 symmetric z-score normalization against cohort), wired `as_norm` into `evaluate_o1_embeddings()` and `--as-norm` into `09_gate_m.py` to penalize generic-style strangers and stabilize FAR thresholds. Verified with unit test in `test_openset.py`.
+
+### 2026-12-31 — Netherite Tier Benchmark (`2026-12-31-netherite-f0-s42-60ep`) + AS-norm
+- Trained lean 16-channel **`netherite`** (128 ch, 128-d emb, ~0.90M params) on capped 60-runs/player `.tar` (`cb2e7b077b91`, `3,067` probes):
+  - **Rank-1:** **100.00%** (`3,067/3,067`, 95% CI `1.000–1.000`); **Rank-5:** **100.00%**; **Pooled EER:** **0.00%**.
+  - **Open-set EER (`test_unknown`):** **0.26%** raw (95% CI `0.1%–0.4%`) → **0.23%** with **`--as-norm`** (~3× lower than `bedrock` `0.64%`, ~3.5× lower than `diamond` `0.82%`).
+  - **DIR@1%FAR:** **99.90%** (raw) / **99.87%** (`--as-norm`).
+  - **DIR@0.1%FAR:** **99.58%** (raw) → **99.67%** (`--as-norm`) — +5.09 pts over `bedrock` (`94.58%`).
+  - **O2 (244 → 306, zero retraining):** **0.00%** first-appearance FAR; returning rank-1 **99.28%** (`n=1`), **99.91%** (`n=3/5/10`); returning false-new drops to **1.70%** (`n=3`) / **1.40%** (`n=10`); known degradation **0.0000**.
+  - **Evidence curve:** 1 window **85.49%** r1 → 2 windows **95.30%** → 5 windows **99.84%** (`89.96%` DIR) → 10 windows **100.00%** r1 (**99.63%** DIR).
+  - **Account-sharing:** AUROC **1.0000**; **R1-filtered:** identical (`0.27%` raw / `0.23%` AS-norm).
+- **Verdict:** **`netherite` + AS-norm** is the clear flagship winner across every single metric.
+- **Iron Tier Benchmark (`2026-12-30-iron-f0-s44-60ep`, 48 ch, ~125k params, lean 16-ch, capped 60/player):**
+  - **Rank-1:** **99.87%** (`99.6%–100.0%` CI), **Rank-5:** `99.93%`, **Pooled EER:** `0.13%`.
+  - **Open-set EER (`test_unknown`):** **1.73%** raw (`1.69%` R1-filtered) / `2.40%` with `--as-norm`.
+  - **DIR@1%FAR:** **94.26%** raw → **96.74%** (`--as-norm`); **DIR@0.1%FAR:** **80.27%** raw → **86.24%** (`--as-norm`).
+  - **O2 (244 → 306, zero retraining):** **0.00%** first-appearance FAR; returning rank-1 **99.45%** (`n=3`) / **99.70%** (`n=10`); returning false-new `16.33%`; known degradation **0.0000**.
+  - **Evidence curve:** 1 win `42.1%` r1 → 5 win `96.8%` (`14.1%` DIR) → 10 win `99.67%` (`71.3%` DIR); **Account-sharing:** AUROC **1.0000**.
+- **Clean 4-tier scaling curve (`iron` → `diamond` → `bedrock` → `netherite`):**
+  - Stranger EER drops cleanly with capacity: `1.73%` (`iron`, 125k) → `0.82%` (`diamond`, 224k) → `0.64%` (`bedrock`, 230k uncapped) → **`0.23%`** (`netherite` + AS-norm, 900k).
+  - 1-minute single-window rank-1 scales sharply: `42.1%` (`iron`) → `64.9%` (`diamond`) → `73.3%` (`bedrock`) → **`85.5%`** (`netherite`).
 - **Further optimizations & tooling added:**
   - Cached `WindowDataset.__len__` (fixed 284M dict lookups/epoch bottleneck).
   - Shared `fast_embed_runs()` (`batch=512`, cross-run batching + `fp16` AMP) across `08_train`, `09_gate_m`, `10_ablate`, `11_s7_eval`; query-run RAM caching in `10_ablate.py`; `--batch 256` + `--tag 60ep` in `colab_runner.ipynb`; 23-channel individual mechanic ablation (`--mode channels`); cleaner console logs across all 4 scripts.

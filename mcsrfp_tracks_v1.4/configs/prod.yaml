@@ -1,0 +1,20 @@
+# 24/7 Production configuration for `mcsrfp prod-ingest`, `prod-watch`, `check`, `prod-pairs`
+ckpt: runs/2026-12-30-diamond-f0-s43-60ep/best.pt
+db: data/prod.sqlite3
+replays_dir: ../TCC/replays
+backup: null                    # optional path for online SQLite backup (e.g. Drive path)
+
+# Gallery & batching
+max_runs_per_player: 60         # 20 old + 20 middle + 20 recent (shifting)
+batch_size: 25
+watch_interval_sec: 60
+
+# Calibrated verdicts (netherite defaults; adjust if swapping tiers)
+thr_1pct: 0.747
+thr_01pct: 0.820
+
+# Fast pre-decode replay filters (checked on meta.json before decompressing replay.rpd)
+filters:
+  min_match_elo: 1350           # require at least one player in the match with eloRate >= 1350 (0 = off)
+  min_meta_version: 40
+  max_files: 2000               # ingest only the N newest .rrf files per run (0 = all)
